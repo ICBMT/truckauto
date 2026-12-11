@@ -1,4 +1,4 @@
-/* ================= TruckAuto SPA ================= */
+/* ================= TruckAuto SPA v2 ================= */
 const API = {
   async req(path, opts = {}) {
     const res = await fetch(path, {
@@ -24,8 +24,12 @@ const state = {
   route: "dashboard",
   carriers: [],
   carriersLoaded: false,
-  filters: { q: "", status: "", availability: "", phone_status: "", truck_type: "" },
-  stats: null,
+  filters: { q: "", status: "", availability: "", risk_tier: "", truck_type: "", state: "", sort: "activation" },
+  providers: [],
+  selectedProvider: "simulated",
+  activeJob: null,
+  pollTimer: null,
+  harvestedStates: [],
 };
 
 const $ = (s, r = document) => r.querySelector(s);
@@ -43,52 +47,75 @@ function toast(msg, kind = "ok") {
   $("#toasts").appendChild(el);
   setTimeout(() => { el.style.opacity = "0"; el.style.transition = ".3s"; setTimeout(() => el.remove(), 320); }, 3400);
 }
-const fmtDate = (d) => d ? new Date(d + (d.endsWith("Z") ? "" : "")).toLocaleDateString(undefined, { month: "short", day: "numeric", year: "numeric" }) : "—";
+const fmtDate = (d) => d ? new Date(d).toLocaleDateString(undefined, { month: "short", day: "numeric", year: "numeric" }) : "—";
 const relTime = (d) => {
   if (!d) return "never";
   const diff = (Date.now() - new Date(d).getTime()) / 1000;
+  if (diff < 0) return "just now";
   if (diff < 60) return "just now";
   if (diff < 3600) return Math.floor(diff / 60) + "m ago";
   if (diff < 86400) return Math.floor(diff / 3600) + "h ago";
   if (diff < 604800) return Math.floor(diff / 86400) + "d ago";
   return fmtDate(d);
 };
-const initials = (n) => (n || "?").split(" ").map((w) => w[0]).slice(0, 2).join("").toUpperCase();
+const initials = (n) => (n || "?").split(" ").filter(Boolean).map((w) => w[0]).slice(0, 2).join("").toUpperCase();
 
-function scoreClass(s) { return s >= 70 ? "hi" : s >= 40 ? "mid" : s > 0 ? "lo" : "na"; }
-function scoreHTML(s) {
-  const c = scoreClass(s);
-  return `<span class="score ${c}"><span class="score-bar"><i style="width:${Math.min(100, s)}%"></i></span>${s || 0}</span>`;
+function meterClass(v) { return v >= 65 ? "m-good" : v >= 35 ? "m-mid" : "m-bad"; }
+function meterRow(label, value, hint) {
+  return `<div class="meter-row" title="${esc(hint || "")}">
+      <span class="m-label">${label}</span>
+      <span class="meter-track ${meterClass(value)}"><i style="width:${Math.max(2, Math.min(100, value))}%"></i></span>
+      <span class="m-val">${value}</span>
+    </div>`;
 }
-const phonePill = (c) => {
+
+const activationCell = (v) => `<div style="display:flex;align-items:center;gap:7px">
+    <span class="meter-track ${meterClass(v)}" style="width:52px"><i style="width:${Math.max(2, Math.min(100, v))}%"></i></span>
+    <span style="font-size:12px;font-weight:700;font-variant-numeric:tabular-nums">${v}</span>
+  </div>`;
+
+const TIER_INFO = {
+  callable: { cls: "callable", label: "Call now", short: "Call now" },
+  caution: { cls: "caution", label: "Worth a call", short: "Worth a call" },
+  stale: { cls: "stale", label: "Long shot", short: "Long shot" },
+  dead: { cls: "dead", label: "Don't dial", short: "Don't dial" },
+  unknown: { cls: "unknown", label: "Unscored", short: "Unscored" },
+};
+function tierPill(tier, short = false) {
+  const t = TIER_INFO[tier] || TIER_INFO.unknown;
+  return `<span class="tier ${t.cls}"><span class="tdot"></span>${short ? t.short : t.label}</span>`;
+}
+
+const LINE_LABEL = {
+  mobile: "Mobile", landline: "Landline", fixed_or_mobile: "Mobile/landline",
+  voip: "VoIP", toll_free: "Toll-free", premium: "Premium", personal: "Personal",
+  uan: "IVR", pager: "Pager", voicemail: "Voicemail", shared_cost: "Shared cost", unknown: "Unknown",
+};
+const lineLabel = (t) => LINE_LABEL[t] || "Unknown";
+
+const SOURCE_LABEL = { fmcsa: "FMCSA", census_csv: "Census CSV", simulated: "Simulated", csv_import: "Imported", manual: "Manual", seed_demo: "Simulated" };
+function srcBadge(source) {
+  const key = source === "seed_demo" ? "simulated" : source;
+  return `<span class="src-badge ${esc(key)}">${esc(SOURCE_LABEL[source] || source || "?")}</span>`;
+}
+
+const loadStatusPill = (s) => {
+  const map = { available: ["amber", "Available"], assigned: ["blue", "Assigned"], in_transit: ["purple", "In transit"], delivered: ["green", "Delivered"], cancelled: ["red", "Cancelled"] };
+  const [cls, label] = map[s] || ["gray", s];
+  return `<span class="pill ${cls}">${label}</span>`;
+};
+const outcomePill = (o) => {
   const map = {
-    verified: ["green", "Verified"], unverified: ["gray", "Unverified"], invalid: ["red", "Invalid"],
-    disconnected_risk: ["red", "Disconnected"], voicemail_risk: ["amber", "Voicemail risk"],
+    answered: ["green", "Answered"], voicemail: ["amber", "Voicemail"], no_answer: ["red", "No answer"],
+    busy: ["amber", "Busy"], callback_requested: ["purple", "Callback"], disconnected: ["red", "Disconnected"],
+    wrong_number: ["red", "Wrong number"],
   };
-  const [cls, label] = map[c] || ["gray", c || "Unknown"];
+  const [cls, label] = map[o] || ["gray", o];
   return `<span class="pill ${cls}"><span class="pdot"></span>${label}</span>`;
 };
 const availPill = (a) => {
   const map = { available: ["green", "Available"], on_load: ["blue", "On load"], home_time: ["amber", "Home time"], unavailable: ["gray", "Unavailable"] };
   const [cls, label] = map[a] || ["gray", a];
-  return `<span class="pill ${cls}">${label}</span>`;
-};
-const OUTCOME_PILL = {
-  answered: ["green", "Answered"],
-  voicemail: ["amber", "Voicemail"],
-  no_answer: ["red", "No answer"],
-  busy: ["amber", "Busy"],
-  callback_requested: ["purple", "Callback requested"],
-  disconnected: ["red", "Disconnected"],
-  wrong_number: ["red", "Wrong number"],
-};
-const outcomePill = (o) => {
-  const [cls, label] = OUTCOME_PILL[o] || ["gray", String(o || "").replace(/_/g, " ")];
-  return `<span class="pill ${cls}"><span class="pdot"></span>${label}</span>`;
-};
-const loadStatusPill = (s) => {
-  const map = { available: ["amber", "Available"], assigned: ["blue", "Assigned"], in_transit: ["purple", "In transit"], delivered: ["green", "Delivered"], cancelled: ["red", "Cancelled"] };
-  const [cls, label] = map[s] || ["gray", s];
   return `<span class="pill ${cls}">${label}</span>`;
 };
 const money = (n) => "$" + Math.round(n || 0).toLocaleString();
@@ -106,7 +133,6 @@ window.closeModal = closeModal;
 $("#modalScrim").addEventListener("click", (e) => { if (e.target.id === "modalScrim") closeModal(); });
 $("#modalClose").addEventListener("click", closeModal);
 
-/* ---------- drawer ---------- */
 function closeDrawer() {
   $("#drawer").classList.remove("open");
   $("#drawerScrim").classList.remove("open");
@@ -117,18 +143,24 @@ $("#drawerClose").addEventListener("click", closeDrawer);
 
 /* ================= ROUTER ================= */
 const ROUTES = {
-  dashboard: { title: "Dashboard", sub: "Your dispatch operation at a glance", render: renderDashboard },
-  carriers: { title: "Carriers", sub: "Verified driver contacts, scored for answerability", render: renderCarriers },
+  dashboard: { title: "Dashboard", sub: "Harvest health and contactability at a glance", render: renderDashboard },
+  harvest: { title: "Harvest", sub: "Pull carrier records continuously from a live source", render: renderHarvest },
+  carriers: { title: "Carriers", sub: "Scored contacts — activation risk and answer odds", render: renderCarriers },
   loads: { title: "Loads", sub: "Available freight and carrier assignments", render: renderLoads },
-  calls: { title: "Call Log", sub: "Every call outcome trains your answer-rate model", render: renderCalls },
+  calls: { title: "Call Log", sub: "Every outcome retrains your answer-rate model", render: renderCalls },
   import: { title: "Import Data", sub: "Bring in your own carrier list via CSV", render: renderImport },
-  settings: { title: "Settings", sub: "Verification provider and company details", render: renderSettings },
+  settings: { title: "Settings", sub: "Data sources, engine tuning and company profile", render: renderSettings },
 };
+
+function stopPolling() {
+  if (state.pollTimer) { clearInterval(state.pollTimer); state.pollTimer = null; }
+}
 
 async function navigate() {
   const hash = location.hash.replace(/^#\/?/, "") || "dashboard";
   const route = ROUTES[hash] ? hash : "dashboard";
   state.route = route;
+  stopPolling();
   $$(".nav-item").forEach((a) => a.classList.toggle("active", a.dataset.route === route));
   $("#pageTitle").textContent = ROUTES[route].title;
   $("#pageSub").textContent = ROUTES[route].sub;
@@ -145,44 +177,74 @@ window.addEventListener("hashchange", navigate);
 
 /* ================= DASHBOARD ================= */
 async function renderDashboard() {
-  const [stats, top, recent] = await Promise.all([
+  const [stats, top, recent, breakdown] = await Promise.all([
     API.get("/api/dashboard/stats"),
     API.get("/api/dashboard/top-carriers?limit=7"),
     API.get("/api/dashboard/recent-calls?limit=8"),
+    API.get("/api/dashboard/risk-breakdown"),
   ]);
-  state.stats = stats;
   $("#navCarrierCount").textContent = stats.total_carriers;
 
-  const statCard = (label, val, sub, icon) => `
-    <div class="stat">
-      <div class="s-top"><span class="s-label">${label}</span><span class="s-ico">${icon}</span></div>
-      <div class="s-val">${val}</div>
-      <div class="s-sub">${sub}</div>
-    </div>`;
-
-  const icons = {
-    users: `<svg viewBox="0 0 24 24"><path d="M16 21v-2a4 4 0 0 0-4-4H6a4 4 0 0 0-4 4v2"/><circle cx="9" cy="7" r="4"/></svg>`,
-    check: `<svg viewBox="0 0 24 24"><path d="M20 6 9 17l-5-5"/></svg>`,
-    phone: `<svg viewBox="0 0 24 24"><path d="M22 16.92v3a2 2 0 0 1-2.18 2 19.79 19.79 0 0 1-8.63-3.07 19.5 19.5 0 0 1-6-6 19.79 19.79 0 0 1-3.07-8.67A2 2 0 0 1 4.11 2h3a2 2 0 0 1 2 1.72c.13.96.36 1.9.7 2.81a2 2 0 0 1-.45 2.11L8.09 9.91a16 16 0 0 0 6 6l1.27-1.27a2 2 0 0 1 2.11-.45c.9.34 1.85.57 2.81.7A2 2 0 0 1 22 16.92Z"/></svg>`,
-    box: `<svg viewBox="0 0 24 24"><path d="M21 8a2 2 0 0 0-1-1.73l-7-4a2 2 0 0 0-2 0l-7 4A2 2 0 0 0 3 8v8a2 2 0 0 0 1 1.73l7 4a2 2 0 0 0 2 0l7-4A2 2 0 0 0 21 16Z"/><path d="m3.3 7 8.7 5 8.7-5"/></svg>`,
-    alert: `<svg viewBox="0 0 24 24"><path d="M10.29 3.86 1.82 18a2 2 0 0 0 1.71 3h16.94a2 2 0 0 0 1.71-3L13.71 3.86a2 2 0 0 0-3.42 0Z"/><path d="M12 9v4M12 17h.01"/></svg>`,
-  };
+  const total = stats.total_carriers || 1;
+  const pct = (n) => Math.round((n / total) * 100);
+  const dist = [
+    { k: "callable", n: stats.callable_count, c: "#22c55e" },
+    { k: "caution", n: stats.caution_count, c: "#f59e0b" },
+    { k: "stale", n: stats.stale_count, c: "#f97316" },
+    { k: "dead", n: stats.dead_count, c: "#ef4444" },
+  ];
 
   $("#view").innerHTML = `
     <div class="stat-grid">
-      ${statCard("Total carriers", stats.total_carriers, `${stats.active_carriers} active`, icons.users)}
-      ${statCard("Verified numbers", stats.verified_numbers, `${stats.unverified_numbers} awaiting check`, icons.check)}
-      ${statCard("Answer rate", stats.answer_rate + "%", `${stats.total_calls} calls logged`, icons.phone)}
-      ${statCard("Flagged numbers", stats.invalid_numbers, "invalid / disconnected", icons.alert)}
-      ${statCard("Available now", stats.available_now, `${stats.active_loads} active loads`, icons.box)}
+      <div class="stat">
+        <div class="s-top"><span class="s-label">Carriers on file</span><span class="s-ico"><svg viewBox="0 0 24 24"><path d="M16 21v-2a4 4 0 0 0-4-4H6a4 4 0 0 0-4 4v2"/><circle cx="9" cy="7" r="4"/></svg></span></div>
+        <div class="s-val">${stats.total_carriers}</div>
+        <div class="s-sub">${stats.active_carriers} active · ${stats.available_now} available now</div>
+      </div>
+      <div class="stat">
+        <div class="s-top"><span class="s-label">Call now</span><span class="s-ico" style="color:#4ade80"><svg viewBox="0 0 24 24"><path d="M22 16.92v3a2 2 0 0 1-2.18 2 19.79 19.79 0 0 1-8.63-3.07 19.5 19.5 0 0 1-6-6 19.79 19.79 0 0 1-3.07-8.67A2 2 0 0 1 4.11 2h3a2 2 0 0 1 2 1.72c.13.96.36 1.9.7 2.81a2 2 0 0 1-.45 2.11L8.09 9.91a16 16 0 0 0 6 6l1.27-1.27a2 2 0 0 1 2.11-.45c.9.34 1.85.57 2.81.7A2 2 0 0 1 22 16.92Z"/></svg></span></div>
+        <div class="s-val" style="color:#4ade80">${stats.callable_count}</div>
+        <div class="s-sub">${pct(stats.callable_count)}% of your list</div>
+      </div>
+      <div class="stat">
+        <div class="s-top"><span class="s-label">Don't dial</span><span class="s-ico" style="color:#f87171"><svg viewBox="0 0 24 24"><path d="M12 2 2 22h20L12 2Z"/><path d="M12 9v5M12 18h.01"/></svg></span></div>
+        <div class="s-val" style="color:#f87171">${stats.dead_count}</div>
+        <div class="s-sub">${pct(stats.dead_count)}% dead or disconnected</div>
+      </div>
+      <div class="stat">
+        <div class="s-top"><span class="s-label">Avg activation</span><span class="s-ico"><svg viewBox="0 0 24 24"><path d="M22 12h-4l-3 9L9 3l-3 9H2"/></svg></span></div>
+        <div class="s-val">${stats.avg_activation}<span style="font-size:14px;color:var(--muted-2)">%</span></div>
+        <div class="s-sub">likelihood numbers are still live</div>
+      </div>
+      <div class="stat">
+        <div class="s-top"><span class="s-label">Answer rate</span><span class="s-ico"><svg viewBox="0 0 24 24"><path d="M3 3v18h18"/><path d="m19 9-5 5-4-4-3 3"/></svg></span></div>
+        <div class="s-val">${stats.answer_rate}<span style="font-size:14px;color:var(--muted-2)">%</span></div>
+        <div class="s-sub">${stats.total_calls} calls logged</div>
+      </div>
     </div>
-
-    ${stats.total_calls === 0 ? `<div class="banner" style="margin-top:16px"><svg viewBox="0 0 24 24"><circle cx="12" cy="12" r="10"/><path d="M12 16v-4M12 8h.01"/></svg><div><strong>No calls logged yet.</strong> Answer rates stay at 0% until you log real outcomes in the Call Log — that's what makes the scoreboard meaningful.</div></div>` : ""}
 
     <div class="grid-2">
       <div class="card">
-        <div class="card-head"><div><h3>Top answerability</h3><p>Highest-scoring active drivers to call first</p></div>
-          <button class="btn ghost sm" onclick="location.hash='#/carriers'">View all</button></div>
+        <div class="card-head">
+          <div><h3>Risk distribution</h3><p>Where your ${stats.total_carriers} carriers sit right now</p></div>
+          <button class="btn ghost sm" onclick="location.hash='#/carriers'">Work the list</button>
+        </div>
+        <div class="card-body">
+          <div class="dist">
+            ${dist.map((d) => `<i style="width:${pct(d.n)}%;background:${d.c}"></i>`).join("")}
+          </div>
+          <div class="dist-key" style="margin-bottom:16px">
+            ${dist.map((d) => `<span><i style="background:${d.c}"></i>${TIER_INFO[d.k].label} · ${d.n}</span>`).join("")}
+          </div>
+          <div class="split-2">
+            ${Object.entries(breakdown.lines).filter(([k]) => k !== "unknown" && k !== "none").slice(0, 4).map(([k, v]) =>
+              `<div class="mini-stat"><strong>${v}</strong><span>${esc(lineLabel(k))} lines</span></div>`).join("")}
+          </div>
+        </div>
+      </div>
+
+      <div class="card">
+        <div class="card-head"><div><h3>Best calls right now</h3><p>Highest joint probability of a human answering</p></div></div>
         <div class="card-body flush">
           ${top.length ? `<div class="mini-list">${top.map((c) => `
             <div class="mini-row" style="cursor:pointer" onclick="openCarrier(${c.id})">
@@ -191,41 +253,349 @@ async function renderDashboard() {
                 <strong>${esc(c.driver_name)}</strong>
                 <span>${esc(c.truck_type)} · ${esc(c.home_base_state || "—")} · ${esc(c.phone)}</span>
               </div>
-              <div class="m-right">${scoreHTML(c.answerability_score)}<div style="margin-top:5px">${availPill(c.availability)}</div></div>
+              <div class="m-right">${tierPill(c.risk_tier, true)}<div style="margin-top:4px;font-size:11px;color:var(--muted-2)">answers ${c.answerability_score}%</div></div>
             </div>`).join("")}</div>`
-            : `<div class="empty"><h4>No carriers yet</h4><p>Add a carrier or import a CSV to get started.</p></div>`}
+            : `<div class="empty"><h4>No carriers yet</h4><p>Head to Harvest and start pulling records.</p></div>`}
         </div>
       </div>
+    </div>
 
-      <div class="card">
-        <div class="card-head"><div><h3>Recent activity</h3><p>Latest call outcomes</p></div></div>
-        <div class="card-body flush">
-          ${recent.length ? `<div class="mini-list">${recent.map((r) => `
-            <div class="mini-row" style="cursor:pointer" onclick="openCarrier(${r.carrier_id})">
-              <div class="tl-dot" style="background:${r.outcome === "answered" ? "#22c55e" : r.outcome === "voicemail" ? "#f59e0b" : r.outcome === "callback_requested" ? "#a78bfa" : "#ef4444"}"></div>
-              <div class="m-info">
-                <strong>${esc(r.driver_name)}</strong>
-                <span>${esc(r.outcome.replace(/_/g, " "))} · ${relTime(r.called_at)}</span>
-              </div>
-              <div class="m-right mono" style="font-size:11.5px;color:var(--muted-2)">${esc(r.phone)}</div>
-            </div>`).join("")}</div>`
-            : `<div class="empty"><h4>No calls logged</h4><p>Log your first call outcome from a carrier's detail panel.</p></div>`}
-        </div>
+    <div class="card" style="margin-top:16px">
+      <div class="card-head"><div><h3>Recent activity</h3><p>Latest call outcomes</p></div></div>
+      <div class="card-body flush">
+        ${recent.length ? `<div class="mini-list">${recent.map((r) => `
+          <div class="mini-row" style="cursor:pointer" onclick="openCarrier(${r.carrier_id})">
+            <div class="tl-dot" style="background:${r.outcome === "answered" ? "#22c55e" : r.outcome === "voicemail" ? "#f59e0b" : r.outcome === "callback_requested" ? "#a78bfa" : "#ef4444"}"></div>
+            <div class="m-info"><strong>${esc(r.driver_name)}</strong><span>${esc(r.outcome.replace(/_/g, " "))} · ${relTime(r.called_at)}</span></div>
+            <div class="m-right mono" style="font-size:11.5px;color:var(--muted-2)">${esc(r.phone)}</div>
+          </div>`).join("")}</div>`
+          : `<div class="empty"><h4>No calls logged</h4><p>Log outcomes from a carrier's detail panel.</p></div>`}
       </div>
     </div>
   `;
 }
+
+/* ================= HARVEST ================= */
+async function renderHarvest() {
+  const [providers, jobs, hstats] = await Promise.all([
+    API.get("/api/fetch/providers"),
+    API.get("/api/fetch/jobs?limit=8"),
+    API.get("/api/fetch/stats"),
+  ]);
+  state.providers = providers;
+
+  if (!providers.find((p) => p.name === state.selectedProvider && p.available)) {
+    const firstOk = providers.find((p) => p.available);
+    if (firstOk) state.selectedProvider = firstOk.name;
+  }
+  const sel = providers.find((p) => p.name === state.selectedProvider) || providers[0];
+
+  const running = jobs.find((j) => j.running);
+  if (running) state.activeJob = running;
+
+  const fmt = (n) => (n || 0).toLocaleString();
+
+  $("#view").innerHTML = `
+    <div class="harvest-top">
+      <div class="card">
+        <div class="card-head"><div><h3>Data source</h3><p>Where the next batch of carriers comes from</p></div></div>
+        <div class="card-body">
+          <div class="prov-list" id="provList">
+            ${providers.map((p) => {
+              const icon = p.name === "fmcsa" ? "🏛" : p.name === "census_csv" ? "📄" : "🧪";
+              return `<div class="prov ${p.name === state.selectedProvider ? "selected" : ""} ${p.available ? "" : "disabled"}"
+                        data-prov="${esc(p.name)}" data-available="${p.available}">
+                  <div class="p-ico">${icon}</div>
+                  <div class="p-body">
+                    <strong>${esc(p.label)}${p.requires_key ? ' <span class="src-badge">key</span>' : ""}${p.name === "simulated" ? ' <span class="src-badge simulated">demo</span>' : ""}</strong>
+                    <p>${esc(p.description)}</p>
+                    ${!p.available ? `<div class="p-reason">⚠ ${esc(p.reason)}</div>` : ""}
+                  </div>
+                  <div class="p-check"></div>
+                </div>`;
+            }).join("")}
+          </div>
+        </div>
+      </div>
+
+      <div class="card">
+        <div class="card-head"><div><h3>Run settings</h3><p>How far and how long to keep pulling</p></div></div>
+        <div class="card-body">
+          <div class="form-grid">
+            <div class="field">
+              <label>Stop after N carriers</label>
+              <input id="hTarget" type="number" min="1" placeholder="Blank = until stopped" />
+            </div>
+            <div class="field">
+              <label>Mode</label>
+              <select id="hMode">
+                <option value="harvest">Harvest new records</option>
+                <option value="refresh">Refresh existing</option>
+              </select>
+            </div>
+            <div class="field full">
+              <label>Limit to states <span style="color:#5b6678;font-weight:400">(optional)</span></label>
+              <div class="chip-select" id="stateChips">
+                ${STATES.map((s) => `<span class="chip-sel ${state.harvestedStates.includes(s) ? "on" : ""}" data-st="${s}">${s}</span>`).join("")}
+              </div>
+            </div>
+            <div class="field full">
+              <label class="toggle">
+                <input type="checkbox" id="hContinuous" />
+                <span class="track"></span>
+                <span>Keep running continuously — loop the source and pick up registry changes</span>
+              </label>
+            </div>
+            <div class="field full">
+              <label class="toggle">
+                <input type="checkbox" id="hRequirePhone" checked />
+                <span class="track"></span>
+                <span>Only keep records that have a phone number</span>
+              </label>
+            </div>
+          </div>
+          <div style="display:flex;gap:9px;margin-top:16px">
+            <button class="btn primary" id="btnStartHarvest" style="flex:1;justify-content:center" ${sel && sel.available ? "" : "disabled"}>
+              <svg viewBox="0 0 24 24"><path d="m5 3 14 9-14 9V3Z"/></svg> Start harvest
+            </button>
+            <button class="btn ghost" id="btnStopHarvest" style="display:none">Stop</button>
+          </div>
+        </div>
+      </div>
+    </div>
+
+    <div class="card job-live" id="liveJobCard" style="margin-top:16px;display:none">
+      <div class="card-head">
+        <div style="display:flex;align-items:center;gap:10px">
+          <span class="live-dot"></span>
+          <div><h3 id="jobTitle">Harvest running</h3><p id="jobNote">Starting…</p></div>
+        </div>
+        <button class="btn ghost sm" id="btnStopLive">Stop</button>
+      </div>
+      <div class="card-body">
+        <div class="progress-wrap ${0 ? "" : "indeterminate"}" id="jobProgress"><i style="width:0%"></i></div>
+        <div class="job-counts" id="jobCounts"></div>
+        <div class="console" id="jobLog" style="margin-top:14px">Waiting for output…</div>
+      </div>
+    </div>
+
+    <div class="grid-2" style="margin-top:16px">
+      <div class="card">
+        <div class="card-head"><div><h3>Recent runs</h3><p>Every harvest, with what it produced</p></div></div>
+        <div class="table-wrap">
+          <table>
+            <thead><tr><th>Source</th><th>Mode</th><th>Status</th><th>New</th><th>Refreshed</th><th>Scanned</th><th></th></tr></thead>
+            <tbody>
+              ${jobs.length ? jobs.map((j) => `
+                <tr onclick="loadJobIntoPanel(${j.id})">
+                  <td class="td-name">${esc(SOURCE_LABEL[j.provider] || j.provider)}<small>${relTime(j.created_at)}</small></td>
+                  <td style="color:var(--muted-2)">${esc(j.mode)}</td>
+                  <td>${jobStatusPill(j.status)}</td>
+                  <td class="mono" style="color:#4ade80">+${fmt(j.created_count)}</td>
+                  <td class="mono">${fmt(j.updated_count)}</td>
+                  <td class="mono" style="color:var(--muted-2)">${fmt(j.found)}</td>
+                  <td class="td-actions">${j.running ? '<span class="live-dot"></span>' : ""}</td>
+                </tr>`).join("")
+              : `<tr><td colspan="7"><div class="empty"><h4>No harvests yet</h4><p>Pick a source above and start your first run.</p></div></td></tr>`}
+            </tbody>
+          </table>
+        </div>
+      </div>
+
+      <div class="card">
+        <div class="card-head"><div><h3>What you've collected</h3><p>By source and by risk tier</p></div></div>
+        <div class="card-body">
+          <div class="kv" style="grid-template-columns:120px 1fr;margin-bottom:14px">
+            <dt>Total carriers</dt><dd>${fmt(hstats.total)}</dd>
+            ${Object.entries(hstats.sources).map(([k, v]) => `<dt>${esc(SOURCE_LABEL[k] || k)}</dt><dd>${fmt(v)}</dd>`).join("")}
+          </div>
+          <div class="dist" style="margin-bottom:10px">
+            ${["callable", "caution", "stale", "dead"].map((k) => {
+              const n = hstats.tiers[k] || 0;
+              const c = { callable: "#22c55e", caution: "#f59e0b", stale: "#f97316", dead: "#ef4444" }[k];
+              return `<i style="width:${(n / (hstats.total || 1)) * 100}%;background:${c}"></i>`;
+            }).join("")}
+          </div>
+          <div class="dist-key">
+            ${["callable", "caution", "stale", "dead"].map((k) => {
+              const c = { callable: "#22c55e", caution: "#f59e0b", stale: "#f97316", dead: "#ef4444" }[k];
+              return `<span><i style="background:${c}"></i>${TIER_INFO[k].label} · ${hstats.tiers[k] || 0}</span>`;
+            }).join("")}
+          </div>
+          <button class="btn ghost sm" style="margin-top:18px;width:100%;justify-content:center" onclick="rescoreAll()">
+            Re-score everything with current data
+          </button>
+        </div>
+      </div>
+    </div>
+  `;
+
+  // provider selection
+  $$("#provList .prov").forEach((el) => {
+    el.onclick = () => {
+      if (el.dataset.available !== "true") return toast("This source isn't configured yet", "err");
+      state.selectedProvider = el.dataset.prov;
+      $$("#provList .prov").forEach((p) => p.classList.toggle("selected", p === el));
+      const p = state.providers.find((x) => x.name === state.selectedProvider);
+      $("#btnStartHarvest").disabled = !(p && p.available);
+    };
+  });
+
+  // state chips
+  $$("#stateChips .chip-sel").forEach((chip) => {
+    chip.onclick = () => {
+      const s = chip.dataset.st;
+      chip.classList.toggle("on");
+      state.harvestedStates = $$("#stateChips .chip-sel.on").map((c) => c.dataset.st);
+    };
+  });
+
+  $("#btnStartHarvest").onclick = startHarvest;
+  $("#btnStopHarvest").onclick = () => state.activeJob && stopJob(state.activeJob.id);
+  $("#btnStopLive").onclick = () => state.activeJob && stopJob(state.activeJob.id);
+
+  if (state.activeJob && state.activeJob.running) {
+    showJobPanel(state.activeJob);
+    beginPolling(state.activeJob.id);
+  }
+}
+
+function jobStatusPill(status) {
+  const map = {
+    running: ["green", "Running"], queued: ["amber", "Queued"], stopping: ["amber", "Stopping"],
+    stopped: ["gray", "Stopped"], done: ["blue", "Complete"], error: ["red", "Failed"],
+  };
+  const [cls, label] = map[status] || ["gray", status];
+  return `<span class="pill ${cls}">${label}</span>`;
+}
+
+async function startHarvest() {
+  const targetRaw = $("#hTarget").value.trim();
+  const payload = {
+    provider: state.selectedProvider,
+    mode: $("#hMode").value,
+    target_count: targetRaw ? Number(targetRaw) : null,
+    continuous: $("#hContinuous").checked,
+    states: state.harvestedStates,
+    require_phone: $("#hRequirePhone").checked,
+  };
+  try {
+    const job = await API.post("/api/fetch/jobs", payload);
+    state.activeJob = job;
+    showJobPanel(job);
+    beginPolling(job.id);
+    toast(`Harvest started — ${SOURCE_LABEL[job.provider] || job.provider}`);
+  } catch (e) {
+    toast(e.message, "err");
+  }
+}
+window.startHarvest = startHarvest;
+
+function showJobPanel(job) {
+  $("#liveJobCard").style.display = "";
+  $("#jobTitle").textContent = `${SOURCE_LABEL[job.provider] || job.provider} · ${job.mode === "refresh" ? "refresh" : "harvest"}`;
+  $("#jobNote").textContent = job.progress_note || "Running…";
+  $("#btnStopLive").style.display = job.running ? "" : "none";
+  renderJobCounters(job);
+  if (job.log) $("#jobLog").textContent = job.log;
+}
+
+function renderJobCounters(job) {
+  const pctDone = job.target_count ? Math.min(100, ((job.created_count + job.updated_count) / job.target_count) * 100) : 0;
+  const bar = $("#jobProgress");
+  if (bar) {
+    if (job.target_count) {
+      bar.classList.remove("indeterminate");
+      bar.querySelector("i").style.width = pctDone + "%";
+    } else {
+      bar.classList.add("indeterminate");
+    }
+  }
+  const c = $("#jobCounts");
+  if (c) {
+    c.innerHTML = `
+      <div class="jc"><strong>${(job.found || 0).toLocaleString()}</strong><span>scanned</span></div>
+      <div class="jc"><strong style="color:#4ade80">${(job.created_count || 0).toLocaleString()}</strong><span>new</span></div>
+      <div class="jc"><strong style="color:#60a5fa">${(job.updated_count || 0).toLocaleString()}</strong><span>refreshed</span></div>
+      <div class="jc"><strong style="color:var(--muted-2)">${(job.skipped || 0).toLocaleString()}</strong><span>skipped</span></div>
+      <div class="jc"><strong style="color:${job.error_count ? "#f87171" : "var(--muted-2)"}">${(job.error_count || 0).toLocaleString()}</strong><span>errors</span></div>`;
+  }
+}
+
+function beginPolling(jobId) {
+  stopPolling();
+  state.pollTimer = setInterval(async () => {
+    try {
+      const job = await API.get(`/api/fetch/jobs/${jobId}`);
+      state.activeJob = job;
+      showJobPanel(job);
+      const log = $("#jobLog");
+      if (log) {
+        const atBottom = log.scrollHeight - log.scrollTop - log.clientHeight < 40;
+        log.textContent = job.log || "Waiting for output…";
+        if (atBottom) log.scrollTop = log.scrollHeight;
+      }
+      if (!job.running && job.status !== "queued") {
+        stopPolling();
+        $("#btnStopLive").style.display = "none";
+        $("#jobNote").textContent = job.progress_note || "Finished";
+        toast(`Harvest ${job.status}: ${job.created_count} new carriers`, job.status === "error" ? "err" : "ok");
+        state.carriersLoaded = false;
+        if (state.route === "harvest") setTimeout(() => renderHarvest(), 900);
+        else await refreshNavBadge();
+      }
+    } catch (e) { stopPolling(); }
+  }, 900);
+}
+
+async function stopJob(id) {
+  try {
+    const job = await API.post(`/api/fetch/jobs/${id}/stop`);
+    state.activeJob = job;
+    showJobPanel(job);
+    toast("Stopping…", "info");
+  } catch (e) { toast(e.message, "err"); }
+}
+window.stopJob = stopJob;
+
+async function loadJobIntoPanel(id) {
+  try {
+    const job = await API.get(`/api/fetch/jobs/${id}`);
+    if (job.running) { state.activeJob = job; showJobPanel(job); beginPolling(job.id); return; }
+    openModal(`Harvest ${job.id} · ${SOURCE_LABEL[job.provider] || job.provider}`, `
+      <div class="kv" style="grid-template-columns:130px 1fr;margin-bottom:14px">
+        <dt>Status</dt><dd>${jobStatusPill(job.status)}</dd>
+        <dt>Mode</dt><dd>${esc(job.mode)}</dd>
+        <dt>Scanned</dt><dd>${(job.found || 0).toLocaleString()}</dd>
+        <dt>New carriers</dt><dd>${(job.created_count || 0).toLocaleString()}</dd>
+        <dt>Refreshed</dt><dd>${(job.updated_count || 0).toLocaleString()}</dd>
+        <dt>Skipped</dt><dd>${(job.skipped || 0).toLocaleString()}</dd>
+        <dt>Errors</dt><dd>${(job.error_count || 0).toLocaleString()}</dd>
+        <dt>Started</dt><dd>${job.started_at ? new Date(job.started_at).toLocaleString() : "—"}</dd>
+        <dt>Finished</dt><dd>${job.finished_at ? new Date(job.finished_at).toLocaleString() : "—"}</dd>
+      </div>
+      <div class="console" style="height:220px">${esc(job.log || "No log output")}</div>
+    `);
+  } catch (e) { toast(e.message, "err"); }
+}
+window.loadJobIntoPanel = loadJobIntoPanel;
+
+async function rescoreAll() {
+  try {
+    const r = await API.post("/api/fetch/rescore");
+    toast(`Re-scored ${r.scored} carriers`);
+    state.carriersLoaded = false;
+    setTimeout(() => { if (state.route === "harvest") renderHarvest(); else navigate(); }, 400);
+  } catch (e) { toast(e.message, "err"); }
+}
+window.rescoreAll = rescoreAll;
 
 /* ================= CARRIERS ================= */
 async function loadCarriers(force = false) {
   if (state.carriersLoaded && !force) return state.carriers;
   const f = state.filters;
   const qs = new URLSearchParams();
-  if (f.q) qs.set("q", f.q);
-  if (f.status) qs.set("status", f.status);
-  if (f.availability) qs.set("availability", f.availability);
-  if (f.phone_status) qs.set("phone_status", f.phone_status);
-  if (f.truck_type) qs.set("truck_type", f.truck_type);
+  Object.entries(f).forEach(([k, v]) => { if (v) qs.set(k, v); });
   state.carriers = await API.get("/api/carriers?" + qs.toString());
   state.carriersLoaded = true;
   return state.carriers;
@@ -239,90 +609,116 @@ async function renderCarriers() {
   $("#view").innerHTML = `
     <div class="card">
       <div class="toolbar">
-        <select class="select" id="fStatus">${opt([["", "All statuses"], ["active", "Active"], ["inactive", "Inactive"]], f.status)}</select>
+        <select class="select" id="fTier">${opt([["", "Any tier"], ["callable", "Call now"], ["caution", "Worth a call"], ["stale", "Long shot"], ["dead", "Don't dial"]], f.risk_tier)}</select>
         <select class="select" id="fAvail">${opt([["", "Any availability"], ["available", "Available"], ["on_load", "On load"], ["home_time", "Home time"], ["unavailable", "Unavailable"]], f.availability)}</select>
-        <select class="select" id="fPhone">${opt([["", "Any phone status"], ["verified", "Verified"], ["unverified", "Unverified"], ["voicemail_risk", "Voicemail risk"], ["disconnected_risk", "Disconnected"], ["invalid", "Invalid"]], f.phone_status)}</select>
         <select class="select" id="fTruck">${opt([["", "Any equipment"], ...TRUCKS.map((t) => [t, t])], f.truck_type)}</select>
+        <select class="select" id="fState">${opt([["", "Any state"], ...STATES.map((s) => [s, s])], f.state)}</select>
+        <select class="select" id="fSort">${opt([["activation", "Sort: activation"], ["answerability", "Sort: answer odds"], ["company", "Sort: company health"], ["recent", "Sort: recently checked"], ["name", "Sort: name"]], f.sort)}</select>
         <div class="spacer"></div>
-        <span class="count-chip" id="carrierCount">${state.carriers.length} carriers</span>
-        <a class="btn ghost sm" href="/api/carriers/export.csv">Export CSV</a>
+        <span class="count-chip" id="carrierCount">${state.carriers.length}</span>
+        <a class="btn ghost sm" href="/api/carriers/export.csv">Export</a>
       </div>
       <div class="table-wrap">
         <table>
           <thead><tr>
-            <th>Driver / Company</th><th>Phone</th><th>Phone health</th><th>Equipment</th><th>Base</th><th>Availability</th><th>Answer</th><th></th>
+            <th>Carrier</th><th>Phone</th><th>Activation</th><th>Answers</th><th>Tier</th><th>Garage</th><th></th>
           </tr></thead>
           <tbody id="carrierRows">${carrierRowsHTML(state.carriers)}</tbody>
         </table>
       </div>
       <div class="legend">
-        <span><i style="background:#22c55e"></i> Answer score ≥70 — call first</span>
-        <span><i style="background:#f59e0b"></i> 40–69 — decent, expect some voicemail</span>
-        <span><i style="background:#ef4444"></i> &lt;40 — risky, verify before calling</span>
+        <span><i style="background:#22c55e"></i> Call now — live number, healthy company</span>
+        <span><i style="background:#f59e0b"></i> Worth a call — expect voicemail</span>
+        <span><i style="background:#f97316"></i> Long shot</span>
+        <span><i style="background:#ef4444"></i> Don't dial</span>
       </div>
     </div>
   `;
 
   const refresh = async () => {
-    state.filters.q = $("#globalSearch").value.trim();
+    f.q = $("#globalSearch").value.trim();
     await loadCarriers(true);
     $("#carrierRows").innerHTML = carrierRowsHTML(state.carriers);
-    $("#carrierCount").textContent = state.carriers.length + " carriers";
+    $("#carrierCount").textContent = state.carriers.length;
   };
-  $$("#fStatus,#fAvail,#fPhone,#fTruck").forEach((el) => el.addEventListener("change", () => {
-    state.filters.status = $("#fStatus").value;
-    state.filters.availability = $("#fAvail").value;
-    state.filters.phone_status = $("#fPhone").value;
-    state.filters.truck_type = $("#fTruck").value;
-    refresh();
-  }));
+  ["fTier:risk_tier", "fAvail:availability", "fTruck:truck_type", "fState:state", "fSort:sort"].forEach((pair) => {
+    const [id, key] = pair.split(":");
+    $("#" + id).addEventListener("change", () => { f[key] = $("#" + id).value; refresh(); });
+  });
 }
 
 function carrierRowsHTML(list) {
-  if (!list.length) return `<tr><td colspan="8"><div class="empty"><h4>No carriers match</h4><p>Try clearing filters, or import a carrier list from the Import Data page.</p></div></td></tr>`;
+  if (!list.length) return `<tr><td colspan="7"><div class="empty"><h4>No carriers match</h4><p>Clear your filters, or run a harvest to pull records.</p></div></td></tr>`;
   return list.map((c) => `
     <tr onclick="openCarrier(${c.id})">
-      <td class="td-name">${esc(c.driver_name)}<small>${esc(c.company_name || "—")}${c.mc_number ? " · " + esc(c.mc_number) : ""}</small></td>
-      <td class="mono">${esc(c.phone)}</td>
-      <td>${phonePill(c.phone_status)}</td>
-      <td>${esc(c.truck_type)}</td>
-      <td>${esc(c.home_base_city || "—")}${c.home_base_state ? ", " + esc(c.home_base_state) : ""}</td>
-      <td>${availPill(c.availability)}</td>
-      <td>${scoreHTML(c.answerability_score)}</td>
-      <td class="td-actions">
-        <a class="btn ghost sm" href="${telHref(c)}" onclick="event.stopPropagation()">Call</a>
+      <td class="td-name">
+        <div style="display:flex;align-items:center;gap:6px;flex-wrap:wrap">
+          <span>${esc(c.driver_name)}</span>${srcBadge(c.source)}
+        </div>
+        <small>${esc(c.company_name || "—")}${c.mc_number ? " · " + esc(c.mc_number) : ""}</small>
       </td>
+      <td>
+        <div class="mono">${esc(c.phone || "—")}</div>
+        <small style="color:var(--muted-2);font-size:11px">${esc(lineLabel(c.phone_type))}</small>
+      </td>
+      <td>${activationCell(c.activation_probability)}</td>
+      <td><span style="font-weight:700;font-variant-numeric:tabular-nums">${c.answerability_score}<span style="font-size:11px;color:var(--muted-2)">%</span></span></td>
+      <td>${tierPill(c.risk_tier, true)}</td>
+      <td style="color:var(--muted-2);font-size:12px">${esc(c.home_base_city || "—")}${c.home_base_state ? ", " + esc(c.home_base_state) : ""}</td>
+      <td class="td-actions"><a class="btn ghost sm" href="${telHref(c)}" onclick="event.stopPropagation()">Call</a></td>
     </tr>`).join("");
 }
 
 /* ---------- carrier drawer ---------- */
 async function openCarrier(id) {
-  let c;
-  try { c = await API.get("/api/carriers/" + id); } catch (e) { return toast(e.message, "err"); }
+  let c, risk;
+  try {
+    [c, risk] = await Promise.all([API.get("/api/carriers/" + id), API.get("/api/carriers/" + id + "/risk")]);
+  } catch (e) { return toast(e.message, "err"); }
+
   $("#drawerName").textContent = c.driver_name;
   $("#drawerCompany").textContent = c.company_name || "Independent";
 
-  const cls = scoreClass(c.answerability_score);
+  const r = risk.risk;
+  const a = risk.phone_analysis;
   const statusColor = { answered: "#22c55e", voicemail: "#f59e0b", no_answer: "#ef4444", callback_requested: "#a78bfa", disconnected: "#ef4444", busy: "#f59e0b", wrong_number: "#ef4444" };
 
+  const factorsHTML = r.factors.slice().sort((x, y) => x.impact - y.impact).map((f) => `
+    <div class="factor">
+      <span class="f-impact ${f.impact < 0 ? "neg" : f.impact > 0 ? "pos" : "zero"}">${f.impact > 0 ? "+" : ""}${f.impact}</span>
+      <div class="f-body"><strong>${esc(f.label)}</strong><span>${esc(f.detail)}</span></div>
+    </div>`).join("");
+
   $("#drawerBody").innerHTML = `
-      <div class="verify-box">
+    <div class="verify-box">
       <div class="vb-top">
         <div>
-          <div class="vb-score ${cls === "hi" ? "" : ""}" style="color:${cls === "hi" ? "#4ade80" : cls === "mid" ? "#fbbf24" : cls === "lo" ? "#f87171" : "#8b98ad"}">${c.answerability_score}<span style="font-size:13px;font-weight:600;margin-left:4px;color:var(--muted-2)">/100</span></div>
-          <div style="font-size:11px;color:var(--muted-2);margin-top:3px;letter-spacing:.4px;text-transform:uppercase;font-weight:600">Answerability score</div>
+          <div style="font-size:11px;color:var(--muted-2);letter-spacing:.4px;text-transform:uppercase;font-weight:700;margin-bottom:3px">Dial decision</div>
+          <div style="font-size:20px;font-weight:800;letter-spacing:-.5px">${esc(r.tier_label)}</div>
         </div>
-        ${phonePill(c.phone_status)}
+        ${tierPill(r.tier)}
       </div>
-      <div class="phone-big">${esc(c.phone || "No phone on file")}</div>
-      <div class="vb-detail">
-        ${c.phone_type ? `<strong style="color:#b6c3d6">${esc(c.phone_type)}</strong>` : ""}${c.phone_carrier ? ` · ${esc(c.phone_carrier)}` : ""}<br/>
-        Last checked ${relTime(c.last_verified_at)}.
+      <div class="phone-big" style="margin:12px 0 4px">${esc(c.phone || "No phone on file")}</div>
+      <div style="font-size:11.5px;color:var(--muted-2);margin-bottom:14px">
+        ${esc(lineLabel(c.phone_type))}${a.region_state ? " · " + esc(a.region_state) + " area code" : ""}${a.carrier_name ? " · " + esc(a.carrier_name) : ""}
       </div>
+      <div class="meters">
+        ${meterRow("Company alive", r.company_alive, "Is the carrier still operating?")}
+        ${meterRow("Number active", r.activation, "Probability the number still belongs to this carrier")}
+        ${meterRow("Answers phone", r.answerability, "Joint probability a human picks up")}
+      </div>
+      <div class="vb-detail" style="margin-top:12px">${esc(r.tier_detail)} <span style="color:#5b6678">· confidence ${r.confidence}%</span></div>
       <div class="vb-actions">
-        <button class="btn ghost sm" onclick="verifyCarrier(${c.id})">Re-verify</button>
         <a class="btn primary sm" href="${telHref(c)}">Call now</a>
+        <button class="btn ghost sm" onclick="verifyCarrier(${c.id})">Re-check</button>
       </div>
+    </div>
+
+    ${a.issues.length ? `<div class="banner warn" style="margin-bottom:16px"><svg viewBox="0 0 24 24"><path d="M12 2 2 22h20L12 2Z"/><path d="M12 9v5M12 18h.01"/></svg><div><strong>Structural problem:</strong> ${esc(a.issues[0])}</div></div>` : ""}
+
+    <div class="d-sec">
+      <h4>Why this score</h4>
+      <div class="factors">${factorsHTML || '<p style="font-size:12px;color:var(--muted-2)">No factors recorded.</p>'}</div>
     </div>
 
     <div class="d-sec">
@@ -334,18 +730,20 @@ async function openCarrier(id) {
     </div>
 
     <div class="d-sec">
-      <h4>Details</h4>
+      <h4>Carrier record</h4>
       <dl class="kv">
-        <dt>MC / DOT</dt><dd>${esc(c.mc_number || "—")} / ${esc(c.dot_number || "—")}</dd>
+        <dt>DOT / MC</dt><dd>${esc(c.dot_number || "—")} / ${esc(c.mc_number || "—")}</dd>
+        <dt>Authority</dt><dd>${authorityText(c.authority_status)}</dd>
+        <dt>MCS-150</dt><dd>${esc(c.mcs150_date || "—")}</dd>
+        <dt>Out of service</dt><dd>${c.oos_date ? `<span style="color:#f87171">${esc(c.oos_date)}</span>` : "—"}</dd>
+        <dt>Fleet</dt><dd>${c.power_units || 0} power units · ${c.drivers || 0} drivers</dd>
         <dt>Equipment</dt><dd>${esc(c.truck_type)}${c.equipment ? " · " + esc(c.equipment) : ""}</dd>
-        <dt>Home base</dt><dd>${esc(c.home_base_city || "—")}${c.home_base_state ? ", " + esc(c.home_base_state) : ""}</dd>
+        <dt>Garage</dt><dd>${esc(c.home_base_city || "—")}${c.home_base_state ? ", " + esc(c.home_base_state) : ""}</dd>
         <dt>Email</dt><dd>${esc(c.email || "—")}</dd>
         <dt>Availability</dt><dd>${availPill(c.availability)}</dd>
-        <dt>Rating</dt><dd>${"★".repeat(Math.round(c.rating || 0))} <span style="color:var(--muted-2)">${(c.rating || 0).toFixed(1)}</span></dd>
+        <dt>Source</dt><dd>${srcBadge(c.source)} ${esc(c.source_detail || "")}</dd>
+        <dt>Checked</dt><dd>${relTime(c.last_verified_at)}</dd>
         <dt>Loads hauled</dt><dd>${c.total_loads}</dd>
-        <dt>Last contact</dt><dd>${c.last_contacted_at ? relTime(c.last_contacted_at) : "Never"}</dd>
-        <dt>Source</dt><dd>${esc(c.source || "—")}</dd>
-        <dt>Notes</dt><dd>${esc(c.notes || "—")}</dd>
       </dl>
     </div>
 
@@ -363,7 +761,6 @@ async function openCarrier(id) {
   $("#drawer").classList.add("open");
   $("#drawerScrim").classList.add("open");
 
-  // load history
   try {
     const all = await API.get("/api/calls?limit=500");
     const mine = all.filter((x) => x.carrier_id === c.id).slice(0, 12);
@@ -371,15 +768,24 @@ async function openCarrier(id) {
       ? mine.map((x) => `<div class="tl-item"><div class="tl-dot" style="background:${statusColor[x.outcome] || "#647084"}"></div>
           <div class="tl-body"><strong>${esc(x.outcome.replace(/_/g, " "))}</strong><span>${relTime(x.called_at)}${x.duration_sec ? " · " + x.duration_sec + "s" : ""}</span>
           ${x.notes ? `<small>${esc(x.notes)}</small>` : ""}</div></div>`).join("")
-      : `<p style="font-size:12px;color:var(--muted-2)">No calls logged yet. Use the buttons above after you dial.</p>`;
+      : `<p style="font-size:12px;color:var(--muted-2)">No calls logged yet.</p>`;
   } catch {}
 }
 window.openCarrier = openCarrier;
 
+function authorityText(v) {
+  const s = String(v || "").toUpperCase();
+  if (!s) return `<span style="color:var(--muted-2)">Unknown</span>`;
+  if (s === "Y" || s === "ACTIVE") return `<span style="color:#4ade80">Active</span>`;
+  if (s === "N" || s === "INACTIVE") return `<span style="color:#fbbf24">Inactive</span>`;
+  if (s === "X" || s === "REVOKED") return `<span style="color:#f87171">Revoked / out of service</span>`;
+  return esc(v);
+}
+
 async function verifyCarrier(id) {
   try {
     const v = await API.post(`/api/carriers/${id}/verify`);
-    toast(`Verified: ${v.phone_status.replace(/_/g, " ")} (${v.answerability_score}/100)`);
+    toast(`Re-checked — ${v.risk_tier.replace(/_/g, " ")} (${v.answerability_score}%)`);
     state.carriersLoaded = false;
     openCarrier(id);
     if (state.route === "carriers") renderCarriers();
@@ -388,9 +794,8 @@ async function verifyCarrier(id) {
 window.verifyCarrier = verifyCarrier;
 
 async function logCall(carrierId, outcome) {
-  const needsNotes = ["answered", "callback_requested"].includes(outcome);
   let notes = "";
-  if (needsNotes) {
+  if (["answered", "callback_requested"].includes(outcome)) {
     notes = prompt("Optional note for this call (rate, lane, follow-up):", "") || "";
   }
   try {
@@ -405,17 +810,21 @@ async function logCall(carrierId, outcome) {
 window.logCall = logCall;
 
 /* ---------- carrier form ---------- */
-async function showCarrierForm(carrier = null) {
+function showCarrierForm(carrier = null) {
   const c = carrier || {};
   const opt = (arr, cur) => arr.map((v) => `<option value="${v}" ${cur === v ? "selected" : ""}>${v}</option>`).join("");
   openModal(carrier ? "Edit carrier" : "Add carrier", `
     <div class="form-grid">
-      <div class="field full"><label>Driver name *</label><input id="fmName" value="${esc(c.driver_name || "")}" placeholder="Marcus Bell" /></div>
+      <div class="field full"><label>Driver / contact name *</label><input id="fmName" value="${esc(c.driver_name || "")}" placeholder="Marcus Bell" /></div>
       <div class="field"><label>Company</label><input id="fmCompany" value="${esc(c.company_name || "")}" placeholder="Ironline Logistics" /></div>
       <div class="field"><label>Phone *</label><input id="fmPhone" value="${esc(c.phone || "")}" placeholder="(214) 555-0142" /></div>
       <div class="field"><label>Email</label><input id="fmEmail" value="${esc(c.email || "")}" placeholder="driver@company.com" /></div>
-      <div class="field"><label>MC number</label><input id="fmMC" value="${esc(c.mc_number || "")}" placeholder="MC123456" /></div>
       <div class="field"><label>DOT number</label><input id="fmDOT" value="${esc(c.dot_number || "")}" placeholder="1234567" /></div>
+      <div class="field"><label>MC number</label><input id="fmMC" value="${esc(c.mc_number || "")}" placeholder="MC123456" /></div>
+      <div class="field"><label>Authority status</label><select id="fmAuth">${opt([["", "Unknown"], ["Y", "Active"], ["N", "Inactive"], ["X", "Revoked"]], c.authority_status || "")}</select></div>
+      <div class="field"><label>MCS-150 date</label><input id="fmMcs" type="date" value="${esc(c.mcs150_date || "")}" /></div>
+      <div class="field"><label>Power units</label><input id="fmUnits" type="number" value="${c.power_units || 0}" /></div>
+      <div class="field"><label>Drivers</label><input id="fmDrivers" type="number" value="${c.drivers || 0}" /></div>
       <div class="field"><label>Equipment</label><select id="fmTruck">${opt(TRUCKS, c.truck_type || "Dry Van")}</select></div>
       <div class="field"><label>Home base state</label><select id="fmState"><option value="">—</option>${opt(STATES, c.home_base_state)}</select></div>
       <div class="field"><label>City</label><input id="fmCity" value="${esc(c.home_base_city || "")}" placeholder="Dallas" /></div>
@@ -432,6 +841,10 @@ async function showCarrierForm(carrier = null) {
       email: $("#fmEmail").value.trim(),
       mc_number: $("#fmMC").value.trim(),
       dot_number: $("#fmDOT").value.trim(),
+      authority_status: $("#fmAuth").value,
+      mcs150_date: $("#fmMcs").value,
+      power_units: Number($("#fmUnits").value) || 0,
+      drivers: Number($("#fmDrivers").value) || 0,
       truck_type: $("#fmTruck").value,
       home_base_state: $("#fmState").value,
       home_base_city: $("#fmCity").value.trim(),
@@ -444,7 +857,7 @@ async function showCarrierForm(carrier = null) {
       else await API.post("/api/carriers", payload);
       closeModal();
       state.carriersLoaded = false;
-      toast(carrier ? "Carrier updated" : "Carrier added & phone checked");
+      toast(carrier ? "Carrier updated" : "Carrier added and scored");
       if (state.route === "carriers") renderCarriers();
       else if (state.route === "dashboard") renderDashboard();
       if (carrier) openCarrier(carrier.id);
@@ -454,7 +867,7 @@ async function showCarrierForm(carrier = null) {
 window.showCarrierForm = showCarrierForm;
 
 async function editCarrier(id) {
-  try { const c = await API.get("/api/carriers/" + id); showCarrierForm(c); } catch (e) { toast(e.message, "err"); }
+  try { showCarrierForm(await API.get("/api/carriers/" + id)); } catch (e) { toast(e.message, "err"); }
 }
 window.editCarrier = editCarrier;
 
@@ -471,9 +884,10 @@ async function deleteCarrier(id) {
 window.deleteCarrier = deleteCarrier;
 
 /* ================= LOADS ================= */
+let LOADS_BY_ID = {};
+
 async function renderLoads() {
-  const loads = await API.get("/api/loads");
-  const carriers = await API.get("/api/carriers?limit=500");
+  const [loads, carriers] = await Promise.all([API.get("/api/loads"), API.get("/api/carriers?limit=500")]);
   const cmap = Object.fromEntries(carriers.map((c) => [c.id, c]));
   LOADS_BY_ID = Object.fromEntries(loads.map((l) => [l.id, l]));
 
@@ -528,16 +942,11 @@ function showLoadForm() {
 
   $("#ldSave").onclick = async () => {
     const payload = {
-      load_number: $("#ldNum").value.trim(),
-      broker: $("#ldBroker").value.trim(),
-      origin: $("#ldOrigin").value.trim(),
-      destination: $("#ldDest").value.trim(),
-      pickup_date: $("#ldPickup").value,
-      delivery_date: $("#ldDelivery").value,
-      equipment: $("#ldEquip").value,
-      weight: $("#ldWeight").value.trim(),
-      rate: Number($("#ldRate").value) || 0,
-      miles: Number($("#ldMiles").value) || 0,
+      load_number: $("#ldNum").value.trim(), broker: $("#ldBroker").value.trim(),
+      origin: $("#ldOrigin").value.trim(), destination: $("#ldDest").value.trim(),
+      pickup_date: $("#ldPickup").value, delivery_date: $("#ldDelivery").value,
+      equipment: $("#ldEquip").value, weight: $("#ldWeight").value.trim(),
+      rate: Number($("#ldRate").value) || 0, miles: Number($("#ldMiles").value) || 0,
       commodity: $("#ldCommodity").value.trim(),
     };
     if (!payload.load_number) return toast("Load number is required", "err");
@@ -547,19 +956,17 @@ function showLoadForm() {
 }
 window.showLoadForm = showLoadForm;
 
-let LOADS_BY_ID = {};
-
 async function assignLoad(loadId) {
   const load = LOADS_BY_ID[loadId] || {};
   let carriers = await API.get(`/api/loads/match?equipment=${encodeURIComponent(load.equipment || "")}`);
-  if (!carriers.length) carriers = await API.get("/api/carriers?status=active&limit=100");
+  if (!carriers.length) carriers = await API.get("/api/carriers?limit=100&risk_tier=callable");
   const rows = carriers.map((c) => `
     <div class="mini-row" style="cursor:pointer;border:1px solid var(--line-soft);border-radius:10px;margin-bottom:7px" onclick="doAssign(${loadId}, ${c.id})">
       <div class="avatar">${esc(initials(c.driver_name))}</div>
       <div class="m-info"><strong>${esc(c.driver_name)}</strong><span>${esc(c.truck_type)} · ${esc(c.home_base_city || "")}${c.home_base_state ? ", " + esc(c.home_base_state) : ""} · ${esc(c.phone)}</span></div>
-      <div class="m-right">${scoreHTML(c.answerability_score)}</div>
+      <div class="m-right">${tierPill(c.risk_tier, true)}</div>
     </div>`).join("");
-  openModal(`Assign load ${load.load_number || ""}`, rows || `<div class="empty"><h4>No matching carriers</h4><p>Add carriers or widen the equipment filter.</p></div>`);
+  openModal(`Assign load ${load.load_number || ""}`, rows || `<div class="empty"><h4>No matching carriers</h4><p>Run a harvest or widen the equipment filter.</p></div>`);
 }
 window.assignLoad = assignLoad;
 
@@ -637,18 +1044,18 @@ window.showQuickCall = showQuickCall;
 function renderImport() {
   $("#view").innerHTML = `
     <div class="banner warn">
-      <svg viewBox="0 0 24 24"><path d="M10.29 3.86 1.82 18a2 2 0 0 0 1.71 3h16.94a2 2 0 0 0 1.71-3L13.71 3.86a2 2 0 0 0-3.42 0Z"/><path d="M12 9v4M12 17h.01"/></svg>
-      <div><strong>This tool does not scrape phone numbers, and you shouldn't either.</strong> "Live active numbers guaranteed to answer" isn't something any tool can lawfully or reliably deliver — no API can promise a human picks up. Import carriers you have a lawful basis to contact (your own list, referrals, opt-ins, or publicly listed business dispatch lines), and respect TCPA / DNC rules and opt-outs.</div>
+      <svg viewBox="0 0 24 24"><path d="M12 2 2 22h20L12 2Z"/><path d="M12 9v5M12 18h.01"/></svg>
+      <div><strong>Import only data you have a lawful basis to contact.</strong> Your own book of business, referrals, opt-ins, or published business lines. US cold-calls to mobile numbers without consent carry statutory damages of $500–$1,500 per call under the TCPA. Scrub against the National DNC Registry before any outbound campaign.</div>
     </div>
 
     <div class="grid-2">
       <div class="card">
-        <div class="card-head"><div><h3>Import carriers from CSV</h3><p>Headers are auto-detected — flexible naming</p></div></div>
+        <div class="card-head"><div><h3>Import carriers from CSV</h3><p>Headers auto-detected — every number is scored on arrival</p></div></div>
         <div class="card-body">
           <div class="dropzone" id="dropzone">
             <svg viewBox="0 0 24 24"><path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/><path d="m17 8-5-5-5 5"/><path d="M12 3v12"/></svg>
             <h4>Drop a CSV here, or click to browse</h4>
-            <p>Every imported number is auto-checked on arrival</p>
+            <p>Registry columns like authority_status and mcs150_date sharpen the risk model</p>
             <input type="file" id="csvFile" accept=".csv" style="display:none" />
           </div>
           <div id="importResult" style="margin-top:16px"></div>
@@ -656,26 +1063,23 @@ function renderImport() {
       </div>
 
       <div class="card">
-        <div class="card-head"><div><h3>Expected columns</h3><p>Only a driver name or phone is required</p></div></div>
+        <div class="card-head"><div><h3>Columns we read</h3><p>Only a name or phone is required</p></div></div>
         <div class="card-body">
-          <p style="font-size:12.5px;color:var(--muted-2);line-height:1.6;margin-bottom:12px">
-            Recognized header aliases are matched automatically, so <span class="mono">phone</span>, <span class="mono">phone_number</span>,
-            <span class="mono">mobile</span>, or <span class="mono">cell</span> all work.
-          </p>
           <table style="font-size:12.5px">
             <thead><tr><th>Column</th><th>Aliases</th></tr></thead>
             <tbody>
               <tr><td class="mono">driver_name</td><td style="color:var(--muted-2)">driver, name, contact</td></tr>
               <tr><td class="mono">company_name</td><td style="color:var(--muted-2)">company, carrier</td></tr>
               <tr><td class="mono">phone</td><td style="color:var(--muted-2)">phone_number, mobile, cell</td></tr>
-              <tr><td class="mono">email</td><td style="color:var(--muted-2)">email_address</td></tr>
-              <tr><td class="mono">mc_number</td><td style="color:var(--muted-2)">mc, mc#</td></tr>
               <tr><td class="mono">dot_number</td><td style="color:var(--muted-2)">dot, usdot</td></tr>
-              <tr><td class="mono">truck_type</td><td style="color:var(--muted-2)">equipment_type</td></tr>
+              <tr><td class="mono">mc_number</td><td style="color:var(--muted-2)">mc, mc#</td></tr>
+              <tr><td class="mono">authority_status</td><td style="color:var(--muted-2)">allowed_to_operate</td></tr>
+              <tr><td class="mono">mcs150_date</td><td style="color:var(--muted-2)">mcs_150_date</td></tr>
+              <tr><td class="mono">power_units</td><td style="color:var(--muted-2)">trucks, units</td></tr>
               <tr><td class="mono">home_base_state</td><td style="color:var(--muted-2)">state</td></tr>
             </tbody>
           </table>
-          <a class="btn ghost sm" style="margin-top:14px" href="data:text/csv;charset=utf-8,driver_name,company_name,phone,email,mc_number,dot_number,truck_type,home_base_city,home_base_state%0AMarcus%20Bell,Ironline%20Logistics,(214)%20555-0142,marcus%40ironline.com,MC123456,3456789,Dry%20Van,Dallas,TX%0A" download="carrier-template.csv">Download template</a>
+          <a class="btn ghost sm" style="margin-top:14px" href="data:text/csv;charset=utf-8,driver_name,company_name,phone,dot_number,mc_number,authority_status,mcs150_date,power_units,home_base_state%0AMarcus%20Bell,Ironline%20Logistics,(214)%20486-7123,1234567,MC123456,Y,2026-04-01,1,TX%0A" download="carrier-template.csv">Download template</a>
         </div>
       </div>
     </div>
@@ -701,11 +1105,10 @@ async function uploadCSV(file) {
       <div class="banner" style="margin:0">
         <svg viewBox="0 0 24 24"><path d="M20 6 9 17l-5-5"/></svg>
         <div><strong>Imported ${data.created} of ${data.total} rows.</strong><br/>
-        ${data.skipped_duplicates} skipped (duplicate phone or blank row). Numbers were auto-checked on arrival.</div>
+        ${data.skipped_duplicates} skipped (duplicate number or blank row). Every number was analysed and scored.</div>
       </div>`;
     toast(`Imported ${data.created} carriers`);
     state.carriersLoaded = false;
-    loadCarriers(true);
   } catch (e) {
     $("#importResult").innerHTML = `<div class="banner warn" style="margin:0"><div>${esc(e.message)}</div></div>`;
     toast(e.message, "err");
@@ -715,58 +1118,96 @@ async function uploadCSV(file) {
 /* ================= SETTINGS ================= */
 async function renderSettings() {
   const s = await API.get("/api/settings");
-  $("#verifyTitle").textContent = s.twilio_configured ? "Live verification on" : "Heuristic mode";
-  $("#verifyText").textContent = s.twilio_configured
-    ? "Twilio Lookup is connected — numbers get live carrier + disconnect checks."
-    : "Numbers are format-checked only. Add Twilio keys for live disconnect/carrier checks.";
-  $("#twilioDot").className = "dot " + (s.twilio_configured ? "on" : "off");
 
   $("#view").innerHTML = `
     <div class="banner">
       <svg viewBox="0 0 24 24"><circle cx="12" cy="12" r="10"/><path d="M12 16v-4M12 8h.01"/></svg>
-      <div><strong>Honest note on "numbers that never go to voicemail":</strong> no technology can guarantee a human answers a call. What this system does is rank numbers by measured likelihood — line type (mobile vs landline vs VoIP), live disconnect status via Twilio, and your own historical answer rate per number. Over time the answer-rate data makes your call list dramatically more efficient.</div>
+      <div><strong>No paid APIs, no per-lookup cost.</strong> Everything in the risk engine runs offline and deterministically: NANP structure validation, line-type classification, carrier-registry health, number-age decay and your own call history. Nothing is sent to a third party.</div>
     </div>
 
     <div class="grid-2">
       <div class="card">
-        <div class="card-head"><div><h3>Verification provider</h3><p>Twilio Lookup v2 — live line type & disconnect checks</p></div>
-          <span class="pill ${s.twilio_configured ? "green" : "amber"}"><span class="pdot"></span>${s.twilio_configured ? "Connected" : "Not connected"}</span></div>
+        <div class="card-head">
+          <div><h3>FMCSA live registry</h3><p>Free public API — business phone numbers, authority status, census dates</p></div>
+          <span class="pill ${s.fmcsa_key_set ? "green" : "amber"}"><span class="pdot"></span>${s.fmcsa_key_set ? "Key configured" : "No key"}</span>
+        </div>
         <div class="card-body">
           <p style="font-size:12.5px;color:var(--muted-2);line-height:1.65;margin-bottom:14px">
-            Keys are read from environment variables and never stored in the database or exposed to the browser.
-            Without them, the app runs in <strong style="color:#c9d5e6">heuristic mode</strong>: it validates NANP/E.164 format and
-            estimates answerability from line type, but cannot detect a disconnected line.
+            The FMCSA publishes the motor carrier census for free. It is the only authoritative,
+            lawful source of carrier contact data — and it includes the registry fields that make the
+            risk engine sharp: operating authority, out-of-service dates, MCS-150 filing dates and fleet size.
           </p>
           <div class="form-grid">
-            <div class="field full"><label>TWILIO_ACCOUNT_SID</label><input value="${s.twilio_sid_set ? "•••••••• configured" : ""}" placeholder="ACxxxxxxxx…" disabled /></div>
-            <div class="field full"><label>TWILIO_AUTH_TOKEN</label><input value="${s.twilio_sid_set ? "•••••••• configured" : ""}" placeholder="set in .env" disabled /></div>
-            <div class="field full"><label>TWILIO_LOOKUP_ENABLED</label><input value="${s.twilio_configured ? "true" : "false"}" disabled /></div>
+            <div class="field full"><label>FMCSA_WEBKEY</label>
+              <input value="${s.fmcsa_key_set ? "•••••••• configured" : ""}" placeholder="not set — add to .env" disabled /></div>
+            <div class="field full"><label>API base URL</label><input value="${esc(s.fmcsa_base_url)}" disabled /></div>
           </div>
-          <p style="font-size:11.5px;color:#5b6678;margin-top:12px">
-            Set these in <span class="mono">.env</span>, then restart the server. Get keys at console.twilio.com.
-          </p>
+          <ol style="font-size:12px;color:var(--muted-2);line-height:1.8;margin:14px 0 0 16px">
+            <li>Register at <span class="mono">mobile.fmcsa.dot.gov/QCDevsite</span> — free, instant</li>
+            <li>Add <span class="mono">FMCSA_WEBKEY=your-key</span> to <span class="mono">.env</span></li>
+            <li>Restart, then start a harvest from the Harvest page</li>
+          </ol>
         </div>
       </div>
 
       <div class="card">
-        <div class="card-head"><div><h3>Dispatch profile</h3><p>Shown across the workspace</p></div></div>
+        <div class="card-head"><div><h3>Census CSV files</h3><p>Bulk source with no API key required</p></div></div>
         <div class="card-body">
-          <div class="form-grid">
-            <div class="field full"><label>Company name</label><input id="setCompany" value="${esc(s.company_name)}" /></div>
-            <div class="field full"><label>Dispatcher name</label><input id="setDispatcher" value="${esc(s.dispatcher_name)}" /></div>
+          <p style="font-size:12.5px;color:var(--muted-2);line-height:1.65;margin-bottom:12px">
+            Drop any carrier census extract into <span class="mono">${esc(s.census_dir)}/</span> and it appears
+            as a source on the Harvest page. Column names are matched case-insensitively against the
+            FMCSA census naming and common variants.
+          </p>
+          ${s.census_files.length
+            ? `<div class="kv" style="grid-template-columns:1fr auto">${s.census_files.map((f) => `<dt class="mono">${esc(f)}</dt><dd style="color:#4ade80">ready</dd>`).join("")}</div>`
+            : `<div class="empty" style="padding:24px 10px"><h4>No files yet</h4><p>Upload a .csv into ${esc(s.census_dir)}/ on the server.</p></div>`}
+          <div style="margin-top:16px;padding-top:16px;border-top:1px solid var(--line-soft)">
+            <div class="kv" style="font-size:12.5px">
+              <dt>Automation</dt><dd>${s.automation_enabled ? '<span style="color:#4ade80">On</span> — re-scores every 6h' : '<span style="color:var(--muted-2)">Off</span>'}</dd>
+              <dt>Scoring</dt><dd>Offline · deterministic · free</dd>
+              <dt>Version</dt><dd>2.0.0</dd>
+            </div>
           </div>
-          <div style="display:flex;gap:8px;margin-top:16px">
-            <button class="btn primary" id="saveSettings">Save profile</button>
-            <button class="btn ghost" onclick="verifyAll()">Verify all unverified</button>
+        </div>
+      </div>
+    </div>
+
+    <div class="card" style="margin-top:16px">
+      <div class="card-head"><div><h3>How the score is built</h3><p>Every factor is explainable — click any carrier to see its own breakdown</p></div></div>
+      <div class="card-body">
+        <div class="grid-2" style="margin-top:0">
+          <div>
+            <h4 style="font-size:11px;letter-spacing:.7px;text-transform:uppercase;color:var(--muted-2);margin-bottom:10px">Company alive</h4>
+            <div class="factors">
+              <div class="factor"><span class="f-impact neg">-65</span><div class="f-body"><strong>Authority revoked</strong><span>Cannot legally haul. Almost always a dead company.</span></div></div>
+              <div class="factor"><span class="f-impact neg">-40</span><div class="f-body"><strong>Authority inactive</strong><span>Not currently authorized to operate.</span></div></div>
+              <div class="factor"><span class="f-impact neg">-30</span><div class="f-body"><strong>Out of service</strong><span>Placed OOS by FMCSA. Most never return.</span></div></div>
+              <div class="factor"><span class="f-impact neg">-45</span><div class="f-body"><strong>Stale MCS-150</strong><span>Mandatory every 24 months. Years behind = dormant or defunct.</span></div></div>
+            </div>
           </div>
-          <div style="margin-top:22px;padding-top:18px;border-top:1px solid var(--line-soft)">
-            <h4 style="font-size:11px;letter-spacing:.7px;text-transform:uppercase;color:var(--muted-2);margin-bottom:10px">About</h4>
-            <dl class="kv" style="font-size:12.5px">
-              <dt>Version</dt><dd>1.0.0</dd>
-              <dt>Database</dt><dd>SQLite (truckauto.db)</dd>
-              <dt>Stack</dt><dd>FastAPI · SQLAlchemy · vanilla JS</dd>
-            </dl>
+          <div>
+            <h4 style="font-size:11px;letter-spacing:.7px;text-transform:uppercase;color:var(--muted-2);margin-bottom:10px">Number still active</h4>
+            <div class="factors">
+              <div class="factor"><span class="f-impact neg">-100</span><div class="f-body"><strong>Structurally impossible</strong><span>Fictional 555-01XX, N11 exchange, test range, bad prefix.</span></div></div>
+              <div class="factor"><span class="f-impact neg">-26</span><div class="f-body"><strong>Shared number</strong><span>Listed on 3+ carriers — a dispatch service, not the driver.</span></div></div>
+              <div class="factor"><span class="f-impact neg">-16</span><div class="f-body"><strong>Area-code mismatch</strong><span>Number serves a different market than the carrier's base.</span></div></div>
+              <div class="factor"><span class="f-impact neg">-45</span><div class="f-body"><strong>Disconnect reported</strong><span>You called it and it was dead. Ground truth wins.</span></div></div>
+            </div>
           </div>
+        </div>
+      </div>
+    </div>
+
+    <div class="card" style="margin-top:16px">
+      <div class="card-head"><div><h3>Dispatch profile</h3><p>Shown across the workspace</p></div></div>
+      <div class="card-body">
+        <div class="form-grid">
+          <div class="field"><label>Company name</label><input id="setCompany" value="${esc(s.company_name)}" /></div>
+          <div class="field"><label>Dispatcher name</label><input id="setDispatcher" value="${esc(s.dispatcher_name)}" /></div>
+        </div>
+        <div style="display:flex;gap:8px;margin-top:16px">
+          <button class="btn primary" id="saveSettings">Save profile</button>
+          <button class="btn ghost" onclick="rescoreAll()">Re-score everything</button>
         </div>
       </div>
     </div>
@@ -779,29 +1220,21 @@ async function renderSettings() {
   };
 }
 
-/* ================= GLOBAL ACTIONS ================= */
+/* ================= GLOBAL ================= */
 $("#btnAddCarrier").onclick = () => showCarrierForm();
-$("#btnVerifyAll").onclick = () => verifyAll();
-
-async function verifyAll() {
-  const btn = $("#btnVerifyAll");
+$("#btnRescore").onclick = async () => {
+  const btn = $("#btnRescore");
   const orig = btn.innerHTML;
   btn.disabled = true;
-  btn.innerHTML = `<svg class="spin" viewBox="0 0 24 24"><path d="M21 12a9 9 0 1 1-6.22-8.56"/></svg> Verifying…`;
+  btn.innerHTML = `<svg class="spin" viewBox="0 0 24 24"><path d="M21 12a9 9 0 1 1-2.64-6.36"/><path d="M21 3v5h-5"/></svg> Scoring…`;
   try {
-    let total = 0, more = true;
-    while (more) {
-      const r = await API.post("/api/carriers/verify-batch?limit=50");
-      total += r.checked;
-      more = r.checked === 50;
-    }
-    toast(total ? `Checked ${total} numbers` : "All numbers already verified");
+    const r = await API.post("/api/fetch/rescore");
+    toast(`Re-scored ${r.scored} carriers`);
     state.carriersLoaded = false;
-    if (state.route === "carriers") renderCarriers();
-    else if (state.route === "dashboard") renderDashboard();
+    navigate();
   } catch (e) { toast(e.message, "err"); }
   finally { btn.disabled = false; btn.innerHTML = orig; }
-}
+};
 
 let searchTimer;
 $("#globalSearch").addEventListener("input", (e) => {
@@ -810,31 +1243,51 @@ $("#globalSearch").addEventListener("input", (e) => {
     state.filters.q = e.target.value.trim();
     state.carriersLoaded = false;
     if (state.route !== "carriers") location.hash = "#/carriers";
-    else {
-      loadCarriers(true).then(() => {
-        $("#carrierRows").innerHTML = carrierRowsHTML(state.carriers);
-        $("#carrierCount").textContent = state.carriers.length + " carriers";
-      });
-    }
+    else loadCarriers(true).then(() => {
+      const rows = $("#carrierRows");
+      if (rows) rows.innerHTML = carrierRowsHTML(state.carriers);
+      const cnt = $("#carrierCount");
+      if (cnt) cnt.textContent = state.carriers.length;
+    });
   }, 280);
 });
 
 document.addEventListener("keydown", (e) => {
   if (e.key === "Escape") { closeModal(); closeDrawer(); }
-  if (e.key === "/" && document.activeElement.tagName !== "INPUT" && document.activeElement.tagName !== "TEXTAREA") {
+  if (e.key === "/" && !["INPUT", "TEXTAREA", "SELECT"].includes(document.activeElement.tagName)) {
     e.preventDefault(); $("#globalSearch").focus();
   }
 });
 
-/* ---------- boot ---------- */
-(async function boot() {
+async function refreshNavBadge() {
+  try {
+    const s = await API.get("/api/dashboard/stats");
+    $("#navCarrierCount").textContent = s.total_carriers;
+    const badge = $("#navHarvestBadge");
+    const jobs = await API.get("/api/fetch/jobs?limit=5");
+    const live = jobs.some((j) => j.running);
+    badge.style.display = live ? "" : "none";
+    if (live) badge.textContent = "live";
+  } catch {}
+}
+
+async function syncSidebar() {
   try {
     const s = await API.get("/api/settings");
-    $("#verifyTitle").textContent = s.twilio_configured ? "Live verification on" : "Heuristic mode";
-    $("#verifyText").textContent = s.twilio_configured
-      ? "Twilio connected — live disconnect & carrier checks active."
-      : "Format checks only. Add Twilio keys for live disconnect checks.";
-    $("#twilioDot").className = "dot " + (s.twilio_configured ? "on" : "off");
+    const p = await API.get("/api/fetch/providers");
+    const live = p.find((x) => x.name === "fmcsa" && x.available);
+    $("#verifyTitle").textContent = live ? "Live FMCSA source" : "Offline engine";
+    $("#verifyText").textContent = live
+      ? "Pulling from the FMCSA census. Rows are real registry data."
+      : "Risk engine runs locally on any data you import. Add an FMCSA key for live pulls.";
+    $("#verifyDot").className = "dot " + (live ? "on" : "off");
   } catch {}
+}
+
+/* ---------- boot ---------- */
+(async function boot() {
+  syncSidebar();
+  refreshNavBadge();
   navigate();
+  setInterval(() => { if (!state.activeJob || !state.activeJob.running) refreshNavBadge(); }, 15000);
 })();

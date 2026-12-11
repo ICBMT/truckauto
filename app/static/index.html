@@ -36,6 +36,11 @@
         <span>Carriers</span>
         <em class="nav-badge" id="navCarrierCount">0</em>
       </a>
+      <a href="#/harvest" class="nav-item" data-route="harvest">
+        <svg viewBox="0 0 24 24"><circle cx="12" cy="12" r="2.5"/><path d="M7.5 7.5a6.4 6.4 0 0 0 0 9M16.5 7.5a6.4 6.4 0 0 1 0 9"/><path d="M4.5 4.5a10.6 10.6 0 0 0 0 15M19.5 4.5a10.6 10.6 0 0 1 0 15"/></svg>
+        <span>Harvest</span>
+        <em class="nav-badge" id="navHarvestBadge" style="display:none">live</em>
+      </a>
       <a href="#/loads" class="nav-item" data-route="loads">
         <svg viewBox="0 0 24 24"><path d="M21 8a2 2 0 0 0-1-1.73l-7-4a2 2 0 0 0-2 0l-7 4A2 2 0 0 0 3 8v8a2 2 0 0 0 1 1.73l7 4a2 2 0 0 0 2 0l7-4A2 2 0 0 0 21 16Z"/><path d="m3.3 7 8.7 5 8.7-5"/><path d="M12 22V12"/></svg>
         <span>Loads</span>
@@ -57,13 +62,13 @@
     <div class="sidebar-foot">
       <div class="verify-card" id="verifyCard">
         <div class="vc-head">
-          <span class="dot" id="twilioDot"></span>
-          <strong id="verifyTitle">Checking verifier…</strong>
+          <span class="dot" id="verifyDot"></span>
+          <strong id="verifyTitle">Checking…</strong>
         </div>
         <p id="verifyText">…</p>
-        <a href="#/settings" class="vc-link">Configure →</a>
+        <a href="#/harvest" class="vc-link">Open harvest →</a>
       </div>
-      <div class="sidebar-note">Demo data included · replace before calling</div>
+      <div class="sidebar-note">Simulated rows are labelled — never dial them</div>
     </div>
   </aside>
 
@@ -78,8 +83,8 @@
           <svg viewBox="0 0 24 24"><circle cx="11" cy="11" r="7"/><path d="m21 21-4.3-4.3"/></svg>
           <input id="globalSearch" type="search" placeholder="Search drivers, MC#, phone…" autocomplete="off" />
         </div>
-        <button class="btn ghost" id="btnVerifyAll" title="Re-verify unverified phone numbers">
-          <svg viewBox="0 0 24 24"><path d="M20 6 9 17l-5-5"/></svg> Verify numbers
+        <button class="btn ghost" id="btnRescore" title="Re-run the risk engine over every carrier">
+          <svg viewBox="0 0 24 24"><path d="M21 12a9 9 0 1 1-2.64-6.36"/><path d="M21 3v5h-5"/></svg> Re-score
         </button>
         <button class="btn primary" id="btnAddCarrier">
           <svg viewBox="0 0 24 24"><path d="M12 5v14M5 12h14"/></svg> Add carrier

@@ -11,7 +11,6 @@ _tmp = tempfile.NamedTemporaryFile(suffix=".db", delete=False)
 _tmp.close()
 os.environ["DATABASE_URL"] = f"sqlite:///{_tmp.name}"
 os.environ["AUTOMATION_ENABLED"] = "false"
-os.environ["TWILIO_LOOKUP_ENABLED"] = "false"
 
 import pytest
 from fastapi.testclient import TestClient

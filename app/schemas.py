@@ -2,8 +2,9 @@ from pydantic import BaseModel, Field, ConfigDict
 from typing import Optional
 from datetime import datetime
 
+
 class CarrierBase(BaseModel):
-    driver_name: str = Field(..., min_length=1, max_length=120)
+    driver_name: str = Field(..., min_length=1, max_length=160)
     company_name: str = ""
     phone: str = ""
     email: str = ""
@@ -18,9 +19,16 @@ class CarrierBase(BaseModel):
     rating: float = 5.0
     notes: str = ""
     source: str = "manual"
+    authority_status: str = ""
+    oos_date: str = ""
+    mcs150_date: str = ""
+    power_units: int = 0
+    drivers: int = 0
+
 
 class CarrierCreate(CarrierBase):
     pass
+
 
 class CarrierUpdate(BaseModel):
     driver_name: Optional[str] = None
@@ -37,6 +45,12 @@ class CarrierUpdate(BaseModel):
     availability: Optional[str] = None
     rating: Optional[float] = None
     notes: Optional[str] = None
+    authority_status: Optional[str] = None
+    oos_date: Optional[str] = None
+    mcs150_date: Optional[str] = None
+    power_units: Optional[int] = None
+    drivers: Optional[int] = None
+
 
 class CarrierOut(CarrierBase):
     id: int
@@ -45,12 +59,22 @@ class CarrierOut(CarrierBase):
     phone_carrier: str = ""
     phone_type: str = ""
     answerability_score: int = 0
+    activation_probability: int = 0
+    company_alive_score: int = 0
+    risk_tier: str = "unknown"
+    risk_confidence: int = 0
+    activation_band: str = "inactive"
+    risk_reasons: str = "[]"
+    external_id: str = ""
+    source_detail: str = ""
+    last_fetched_at: Optional[datetime] = None
     last_verified_at: Optional[datetime] = None
     total_loads: int = 0
     last_contacted_at: Optional[datetime] = None
     created_at: Optional[datetime] = None
     updated_at: Optional[datetime] = None
     model_config = ConfigDict(from_attributes=True)
+
 
 class LoadBase(BaseModel):
     load_number: str = Field(..., min_length=1)
@@ -68,8 +92,10 @@ class LoadBase(BaseModel):
     broker: str = ""
     notes: str = ""
 
+
 class LoadCreate(LoadBase):
     pass
+
 
 class LoadUpdate(BaseModel):
     origin: Optional[str] = None
@@ -86,11 +112,13 @@ class LoadUpdate(BaseModel):
     broker: Optional[str] = None
     notes: Optional[str] = None
 
+
 class LoadOut(LoadBase):
     id: int
     created_at: Optional[datetime] = None
     updated_at: Optional[datetime] = None
     model_config = ConfigDict(from_attributes=True)
+
 
 class CallLogCreate(BaseModel):
     carrier_id: int
@@ -99,10 +127,12 @@ class CallLogCreate(BaseModel):
     notes: str = ""
     follow_up_date: str = ""
 
+
 class CallLogOut(CallLogCreate):
     id: int
     called_at: Optional[datetime] = None
     model_config = ConfigDict(from_attributes=True)
+
 
 class VerifyResult(BaseModel):
     phone: str
@@ -112,14 +142,18 @@ class VerifyResult(BaseModel):
     phone_type: str = ""
     phone_carrier: str = ""
     answerability_score: int = 0
+    activation_probability: int = 0
+    risk_tier: str = ""
     detail: str = ""
-    source: str = "heuristic"  # heuristic | twilio
+    source: str = "offline"
+
 
 class ImportResult(BaseModel):
     total: int
     created: int
     skipped_duplicates: int
     errors: list[str] = []
+
 
 class DashboardStats(BaseModel):
     total_carriers: int
@@ -128,6 +162,11 @@ class DashboardStats(BaseModel):
     verified_numbers: int
     unverified_numbers: int
     invalid_numbers: int
+    callable_count: int = 0
+    caution_count: int = 0
+    stale_count: int = 0
+    dead_count: int = 0
+    avg_activation: float = 0.0
     total_loads: int
     active_loads: int
     total_calls: int
