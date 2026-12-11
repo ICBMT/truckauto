@@ -13,13 +13,14 @@ router = APIRouter(prefix="/api/fetch", tags=["harvest"])
 
 
 class JobCreate(BaseModel):
-    provider: str = "fmcsa"
+    provider: str = "dot_census"
     mode: str = "harvest"               # harvest | refresh
     target_count: Optional[int] = Field(default=None, ge=1, le=500000)
     continuous: bool = False
     states: list[str] = []
-    require_contact: bool = True
-    page_size: int = 50
+    active_only: bool = True            # census: skip inactive/pending registrations
+    require_contact: bool = True        # keep only rows with a phone or an email
+    page_size: int = 0                  # 0 = provider default
     delay_seconds: Optional[float] = None
     loop_delay_seconds: float = 5
     file: str = ""
@@ -69,12 +70,33 @@ def _provider_info(name: str) -> dict:
     }
 
 
-@router.get("/fmcsa/diagnose")
-async def fmcsa_diagnose():
-    """Live probe of the FMCSA API — run this first when a harvest looks empty."""
-    from app.services.providers.fmcsa import FMCSAProvider
-    provider = FMCSAProvider()
+@router.get("/dot/diagnose")
+async def dot_diagnose():
+    """
+    Probe the US DOT Open Data portal.
+
+    Run this first when a harvest looks empty: it reports reachability, dataset
+    freshness, how many active carriers the file holds, and a sample record.
+    """
+    from app.services.providers.dot_census import DotCensusProvider
+    provider = DotCensusProvider()
     return await provider.diagnose()
+
+
+@router.get("/dot/dataset")
+async def dot_dataset():
+    """The dataset this install is pointed at, without touching the network."""
+    from app.config import settings
+    return {
+        "base_url": settings.dot_base_url,
+        "dataset_id": settings.dot_dataset_id,
+        "dataset_url": settings.dot_dataset_url,
+        "portal": "data.transportation.gov",
+        "requires_key": False,
+        "app_token_set": settings.dot_app_token_set,
+        "page_size": settings.dot_page_size,
+        "rate_per_sec": settings.dot_rate_per_sec,
+    }
 
 
 @router.get("/providers")
@@ -98,8 +120,9 @@ async def create_job(payload: JobCreate, db: Session = Depends(get_db)):
 
     params = {
         "states": [s.upper() for s in payload.states if s],
+        "active_only": payload.active_only,
         "require_contact": payload.require_contact,
-        "page_size": payload.page_size,
+        "page_size": payload.page_size or None,
         "file": payload.file,
         "seed": payload.seed,
         "loop_delay_seconds": payload.loop_delay_seconds,

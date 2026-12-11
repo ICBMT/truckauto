@@ -40,7 +40,7 @@ class Carrier(Base):
     email_detail = Column(Text, default="[]")
     risk_reasons = Column(Text, default="[]")
 
-    # ---- carrier registry (FMCSA census) fields ----
+    # ---- carrier registry (FMCSA census via the US DOT open data portal) ----
     authority_status = Column(String(32), default="")
     oos_date = Column(String(32), default="")
     mcs150_date = Column(String(32), default="")
@@ -49,7 +49,7 @@ class Carrier(Base):
 
     # ---- provenance ----
     external_id = Column(String(64), default="", index=True)
-    source = Column(String(32), default="manual")     # fmcsa | census_csv | simulated | csv_import | manual
+    source = Column(String(32), default="manual")     # dot_census | census_csv | csv_import | manual
     source_detail = Column(String(200), default="")
     last_fetched_at = Column(DateTime, nullable=True)
     last_verified_at = Column(DateTime, nullable=True)
@@ -105,7 +105,7 @@ class FetchJob(Base):
     """A running (or finished) harvest of carrier records from a data provider."""
     __tablename__ = "fetch_jobs"
     id = Column(Integer, primary_key=True, index=True)
-    provider = Column(String(32), default="fmcsa", index=True)
+    provider = Column(String(32), default="dot_census", index=True)
     mode = Column(String(24), default="harvest")     # harvest | refresh
     params = Column(Text, default="{}")              # JSON filters
     target_count = Column(Integer, nullable=True)    # null = run until stopped

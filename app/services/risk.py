@@ -194,8 +194,14 @@ def _company_health(carrier, factors: list[Factor]) -> tuple[float, int]:
             alive *= 0.42
         elif authority in ("active", "authorized", "y", "yes"):
             factors.append(Factor("authority", "Operating authority",
-                                  "FMCSA shows active operating authority.", 0, "good"))
+                                  "FMCSA shows active operating authority and a USDOT registration "
+                                  "that is current.", 0, "good"))
             alive = min(1.0, alive * 1.08)
+        elif authority in ("pending", "p"):
+            factors.append(Factor("authority", "Operating authority",
+                                  "Registration is pending at FMCSA — the carrier cannot haul "
+                                  "for hire until it is granted.", -25, "warn"))
+            alive *= 0.55
         else:
             factors.append(Factor("authority", "Operating authority",
                                   f"Unrecognized authority status: {authority}.", -8, "warn"))

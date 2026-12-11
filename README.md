@@ -7,9 +7,9 @@ record on how likely you are to reach a decision-maker — by phone **or** email
 and gives you a workable list instead of a spreadsheet graveyard.
 
 ```
-FMCSA QCMobile / census CSV  →  offline phone + email analysis  →  contactability
-                                                                         ↓
-                                                    one ranked list, every channel
+US DOT Open Data portal (FMCSA census)  →  offline phone + email analysis  →  contactability
+         no key, no account                                                          ↓
+                                                              one ranked list, every channel
 ```
 
 No paid verification services. No Twilio. No demo records. Everything runs locally.
@@ -19,12 +19,21 @@ No paid verification services. No Twilio. No demo records. Everything runs local
 ## What it actually does
 
 **Harvest.** Pulls live carrier records from:
-- **FMCSA QCMobile** — the federal motor carrier census. Legal name, DBA, physical
-  address, published business phone, operating-authority status, out-of-service
-  dates, MCS-150 filing date, power units and driver counts. Free key, no card.
-- **Census CSV** — stream any FMCSA census extract (or your own list) from
-  `data/census/`. Works with no API key at all. Files stream row by row, so a
-  multi-gigabyte extract never loads into memory.
+- **The US DOT Open Data portal** — FMCSA's *Company Census File*, published as
+  open federal data at `data.transportation.gov` (dataset `az4n-8mr2`). Roughly
+  4.4 million registrations, 2.2 million of them active, rebuilt daily from a
+  24-hour-old MCMIS database. **No API key, no registration, no account.**
+  One row carries legal name, DBA, the officer FMCSA holds responsible, the
+  physical base, the published business phone, a cell number where one was filed,
+  an email address, USDOT status, MC docket and its status, the MCS-150 filing
+  date, fleet size and operation class.
+- **Census CSV** — stream any census extract (or your own list) from `data/census/`.
+  Files stream row by row, so a multi-gigabyte extract never loads into memory.
+
+The portal is read through its SODA/SoQL API: keyset paging on `dot_number`
+(stable and resumable, unlike `$offset` over 4.4M rows), a token-bucket limiter,
+backoff that honours `Retry-After`, and a short TTL cache so a re-run does not
+re-buy identical pages.
 
 Harvests run for as long as you want, in the background, with live progress:
 scanned / new / updated / skipped / errors, plus a streaming log. Continuous mode
@@ -104,17 +113,20 @@ python run.py
 Open <http://localhost:8000>. The UI shows an empty pipeline and tells you to pick
 a source — because there is no demo data to hide behind.
 
-### 1. Get a free FMCSA key (recommended)
+### 1. Start a harvest — there is nothing to configure
 
-1. Register at <https://mobile.fmcsa.dot.gov/QCDevsite/> — instant, free, no card.
-2. Put `FMCSA_WEBKEY=your-key` in `.env`.
-3. Restart, then open **Settings → FMCSA registry**. The connection probe reports
-   HTTP status, latency and a sample record, so a bad key is obvious in seconds.
-4. **Harvest → Start**.
+Open **Harvest**. Both sources are live out of the box; the DOT portal needs no
+key. Pick **US DOT Open Data — Company Census**, optionally tick one or two states
+(a full national sweep is millions of rows and takes hours), and press **Start**.
+Progress, counters and a streaming log appear on the page.
 
-### 2. Or use a census CSV (no key at all)
+To confirm the portal is reachable first, **Settings** runs a probe: dataset
+freshness, how many active carriers the file currently holds, round-trip latency
+and a sample row.
 
-Download a carrier census extract, drop it in `data/census/`, then
+### 2. Or use a census CSV
+
+Download a census extract, drop it in `data/census/`, then
 **Harvest → Census CSV → Start**. Column names are matched case-insensitively;
 see `data/census/README.md` for the alias table.
 
@@ -129,7 +141,6 @@ see `data/census/README.md` for the alias table.
 ### Docker Compose (Postgres + app)
 
 ```bash
-export FMCSA_WEBKEY=your-key
 export POSTGRES_PASSWORD=$(openssl rand -hex 16)
 docker compose up -d --build
 docker compose logs -f app
@@ -176,10 +187,13 @@ list in `.env.example`.
 | Variable | Default | Purpose |
 |---|---|---|
 | `DATABASE_URL` | `sqlite:///./truckauto.db` | Any SQLAlchemy URL, incl. Postgres |
-| `FMCSA_WEBKEY` | — | Free QCMobile key; enables the live source |
+| `DOT_BASE_URL` | `https://data.transportation.gov` | Portal host |
+| `DOT_DATASET_ID` | `az4n-8mr2` | Company Census File |
+| `SOCRATA_APP_TOKEN` | — | Optional free token; raises throttle ceiling |
 | `CENSUS_DIR` | `data/census` | Folder scanned for census CSVs |
-| `FMCSA_RATE_PER_SEC` | `0.9` | Outbound request cap |
-| `FMCSA_CACHE_TTL` | `86400` | Seconds a response stays reusable |
+| `DOT_RATE_PER_SEC` | `1.0` | Outbound request cap |
+| `DOT_PAGE_SIZE` | `2000` | Rows per request |
+| `DOT_CACHE_TTL` | `3600` | Seconds a page stays reusable |
 | `ENABLE_DNS_CHECKS` | `true` | MX verification for email |
 | `ACCEPT_LANDLINES` | `true` | Treat landlines as a valid route |
 | `AUTOMATION_ENABLED` | `true` | Periodic re-score |
@@ -205,16 +219,18 @@ Interactive docs at `/docs` when `ENABLE_DOCS=true`.
 | `POST` | `/api/calls` | Log an outcome (re-weights the score) |
 | `GET` | `/api/loads/match` | Ranked carriers for a load |
 | `GET` | `/api/fetch/providers` | Available sources + why one is unavailable |
-| `GET` | `/api/fetch/fmcsa/diagnose` | Live connection probe with a fix hint |
+| `GET` | `/api/fetch/dot/dataset` | Which dataset this install reads |
+| `GET` | `/api/fetch/dot/diagnose` | Portal probe: freshness, counts, sample row |
 | `POST` | `/api/fetch/jobs` | Start a harvest (`continuous`, `target_count`, states) |
 | `GET` | `/api/fetch/jobs/{id}` | Progress, counts, streaming log |
 | `POST` | `/api/fetch/jobs/{id}/stop` | Graceful stop |
 
 ```bash
-curl -s localhost:8000/api/fetch/fmcsa/diagnose | jq
+curl -s localhost:8000/api/fetch/dot/diagnose | jq
 curl -s -X POST localhost:8000/api/fetch/jobs \
   -H 'content-type: application/json' \
-  -d '{"provider":"fmcsa","mode":"harvest","target_count":500,"continuous":true}' | jq
+  -d '{"provider":"dot_census","mode":"harvest","target_count":500,
+       "states":["TX"],"active_only":true,"continuous":true}' | jq
 ```
 
 ---
@@ -247,13 +263,13 @@ where a bought list would enter.
 ## Development
 
 ```bash
-make test        # 75 tests: scoring matrix, email analyser, FMCSA client, HTTP surface
+make test        # 89 tests: scoring matrix, email analyser, DOT client, HTTP surface
 make lint        # pyflakes
 make dev         # auto-reload on :8000
 make migrate     # apply additive migrations
 ```
 
-Tests never touch the network: the FMCSA client is exercised through
+Tests never touch the network: the portal client is exercised through
 `httpx.MockTransport`, and DNS checks are disabled so the "unverified but usable"
 path is what gets covered.
 
@@ -274,10 +290,10 @@ app/
     email_verify.py      deliverability analysis
     risk.py              contactability engine (pure functions)
     jobs.py              harvest runner, scoring pipeline
-    providers/           fmcsa (live), census_csv (bulk)
+    providers/           dot_census (live portal), census_csv (bulk)
   static/                index.html, css/app.css, js/app.js
 scripts/migrate.py       idempotent schema upgrade
-tests/                   75 tests
+tests/                   89 tests
 ```
 
 ### Adding a data source
@@ -291,8 +307,11 @@ other record.
 
 ## Known limits
 
-- **The FMCSA key is per-endpoint.** Some keys are scoped to specific endpoints; if
-  `diagnose` reports a 403 with a valid key, check the key's entitled services.
+- **The portal throttles unauthenticated IPs.** A wide sweep will hit 429s; the
+  client backs off and resumes, but the run gets slower. A free Socrata app token
+  (`SOCRATA_APP_TOKEN`) raises the ceiling. Narrowing by state is faster.
+- **The census is a snapshot, not a live lookup.** It is rebuilt daily, so a
+  carrier that registered this morning may not appear until tomorrow.
 - **No phone-to-person verification without a paid API.** Whether a human answers is
   a probability, not a fact — the user's own call log is what makes it accurate.
 - **Email deliverability is MX-level.** Mailbox existence needs an SMTP probe, which

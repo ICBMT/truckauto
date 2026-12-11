@@ -45,11 +45,10 @@ async def lifespan(app: FastAPI):
     jobs.mark_orphans_stopped()
     task = asyncio.create_task(scheduler_loop())
 
-    if not settings.fmcsa_configured:
-        log.warning(
-            "FMCSA_WEBKEY not set — the live registry source is disabled. "
-            "Census CSV import still works."
-        )
+    log.info(
+        "carrier source: US DOT Open Data portal %s (dataset %s) — no API key required",
+        settings.dot_base_url, settings.dot_dataset_id,
+    )
 
     try:
         yield
@@ -66,9 +65,9 @@ async def lifespan(app: FastAPI):
 app = FastAPI(
     title="TruckAuto — Carrier Harvest & Contactability",
     description=(
-        "Harvests motor-carrier records from the FMCSA census and scores every contact "
-        "route — phone and email — for whether it is still live and whether a human "
-        "will respond."
+        "Harvests motor-carrier records from FMCSA's Company Census File, published as "
+        "open data on the US DOT portal, and scores every contact route — phone and "
+        "email — for whether it is still live and whether a human will respond."
     ),
     version=settings.version,
     docs_url=settings.docs_url,
@@ -118,7 +117,12 @@ def readyz():
     payload = {
         "status": "ready" if ok else "degraded",
         "database": detail,
-        "fmcsa_configured": settings.fmcsa_configured,
+        "data_source": {
+            "provider": "dot_census",
+            "base_url": settings.dot_base_url,
+            "dataset_id": settings.dot_dataset_id,
+            "requires_key": False,
+        },
         "environment": settings.environment,
         "version": settings.version,
     }

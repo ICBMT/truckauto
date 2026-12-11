@@ -185,27 +185,57 @@ def test_dashboard_helpers(client):
 # -------------------------------------------------------------------- fetch
 def test_only_real_providers_are_registered(client):
     names = [p["name"] for p in client.get("/api/fetch/providers").json()]
-    assert "fmcsa" in names and "census_csv" in names
-    assert "simulated" not in names
+    assert "dot_census" in names and "census_csv" in names
+    assert "simulated" not in names and "fmcsa" not in names
 
 
-def test_fmcsa_is_unavailable_without_a_key(client):
-    prov = {p["name"]: p for p in client.get("/api/fetch/providers").json()}["fmcsa"]
-    assert prov["available"] is False
-    assert prov["requires_key"] is True
-    assert "FMCSA_WEBKEY" in (prov["reason"] or "")
+def test_dot_census_needs_no_key(client):
+    prov = {p["name"]: p for p in client.get("/api/fetch/providers").json()}["dot_census"]
+    assert prov["available"] is True
+    assert prov["requires_key"] is False
+    assert prov["reason"] in ("", None)
 
 
-def test_diagnose_reports_the_key_is_missing(client):
-    body = client.get("/api/fetch/fmcsa/diagnose").json()
-    assert body["configured"] is False
-    assert body["ok"] is False
-    assert body["hint"]
+def test_dataset_endpoint_describes_the_portal(client):
+    body = client.get("/api/fetch/dot/dataset").json()
+    assert body["dataset_id"] == "az4n-8mr2"
+    assert body["base_url"].startswith("https://data.transportation.gov")
+    assert body["requires_key"] is False
+    assert body["app_token_set"] is False
+
+
+def test_diagnose_endpoint_returns_a_report(client, monkeypatch):
+    """The probe hits the network in production; here it is stubbed."""
+    from app.services.providers.dot_census import DotCensusProvider
+
+    async def fake(self):
+        return {
+            "configured": True, "ok": True, "provider": "dot_census",
+            "dataset": "az4n-8mr2", "records_active": 2196618,
+            "latency_ms": 210.5, "data_updated_at": "2026-12-11T07:00:11+0000",
+            "sample_record": {"company": "FRANK C ALEGRE TRUCKING INC", "state": "CA",
+                              "has_phone": True, "has_email": True, "status_code": "A"},
+            "error": None, "hint": None,
+        }
+
+    monkeypatch.setattr(DotCensusProvider, "diagnose", fake)
+    body = client.get("/api/fetch/dot/diagnose").json()
+    assert body["ok"] is True
+    assert body["records_active"] == 2196618
+    assert body["sample_record"]["has_email"] is True
 
 
 def test_unknown_provider_is_rejected(client):
     r = client.post("/api/fetch/jobs", json={"provider": "simulated", "mode": "harvest"})
     assert r.status_code == 400
+
+
+def test_job_defaults_target_the_dot_portal(client):
+    payload = client.post("/api/fetch/jobs", json={"provider": "census_csv", "mode": "harvest"})
+    assert payload.status_code == 201
+    job = payload.json()
+    assert job["params"]["active_only"] is True
+    assert job["params"]["require_contact"] is True
 
 
 def test_census_harvest_end_to_end(client, census_dir):
@@ -278,6 +308,24 @@ def test_fetch_stats_shape(client):
 
 
 # ------------------------------------------------------------------- import
+def test_census_csv_maps_officer_and_docket(client, census_dir):
+    """A CSV with the portal's own headers should land identically to the API path."""
+    (census_dir / "portal-shaped.csv").write_text(
+        "DOT_NUMBER,LEGAL_NAME,COMPANY_OFFICER_1,TELEPHONE,EMAIL,PHY_STATE,"
+        "STATUS_CODE,DOCKET1,DOCKET1PREFIX,DOCKET1_STATUS_CODE,MCS150_DATE\n"
+        "166925,MARVIN RAINER,MARVIN RAINER,9155265718,mrainer61@yahoo.com,TX,"
+        "A,168878,MC,A,20260514\n"
+    )
+    job = client.post("/api/fetch/jobs", json={"provider": "census_csv", "mode": "harvest"}).json()
+    wait_for_job(client, job["id"])
+    carrier = client.get("/api/carriers").json()[0]
+    assert carrier["company_name"] == "MARVIN RAINER"
+    assert carrier["driver_name"] == "MARVIN RAINER"
+    assert carrier["mc_number"] == "MC168878"
+    assert carrier["home_base_state"] == "TX"
+    assert carrier["risk_tier"] in ("callable", "caution")
+
+
 def test_import_csv(client):
     buf = io.StringIO()
     w = csv.writer(buf)
@@ -300,8 +348,9 @@ def test_import_rejects_a_file_without_headers(client):
 # ----------------------------------------------------------------- settings
 def test_settings_round_trip(client):
     body = client.get("/api/settings").json()
-    assert "census_dir" in body and "fmcsa_key_set" in body
-    assert body["fmcsa_key_set"] is False
+    assert "census_dir" in body
+    assert body["dot_dataset_id"] == "az4n-8mr2"
+    assert body["dot_app_token_set"] is False
     client.put("/api/settings", json={"company_name": "Bell Dispatch",
                                       "dispatcher_name": "Marcus"})
     assert client.get("/api/settings").json()["company_name"] == "Bell Dispatch"

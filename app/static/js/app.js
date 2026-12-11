@@ -35,7 +35,7 @@ const state = {
   carriersLoaded: false,
   filters: { q: "", risk_tier: "", channel: "", state: "", truck_type: "", sort: "contactability", availability: "" },
   providers: [],
-  selectedProvider: "fmcsa",
+  selectedProvider: "dot_census",
   activeJob: null,
   pollTimer: null,
   harvestStates: [],
@@ -103,7 +103,7 @@ const EMAIL_STATUS = {
   none: ["gray", "No email"],
 };
 
-const SOURCE = { fmcsa: "FMCSA", census_csv: "Census CSV", csv_import: "Imported", manual: "Manual", unknown: "?" };
+const SOURCE = { dot_census: "US DOT census", census_csv: "Census CSV", csv_import: "Imported", manual: "Manual", unknown: "?" };
 const srcBadge = (s) => `<span class="src ${esc(s)}">${esc(SOURCE[s] || s || "?")}</span>`;
 
 const chanBadge = (c) => c ? `<span class="chan ${esc(c)}">${esc(c)}</span>` : `<span class="chan">none</span>`;
@@ -294,12 +294,13 @@ function emptyState() {
         </div>
         <h3 style="font-size:16px;font-weight:650;margin-bottom:6px">Your pipeline is empty</h3>
         <p class="muted" style="font-size:12.8px;max-width:420px;margin:0 auto 20px;line-height:1.6">
-          Connect the FMCSA registry or drop a census extract in to start pulling real carrier records.
-          Every record is scored across phone and email the moment it lands.
+          FMCSA's Company Census File is open federal data on the US DOT portal — no key, no signup.
+          Start a harvest, or drop a census extract in. Every record is scored across phone and email
+          the moment it lands.
         </p>
         <div class="row-flex" style="justify-content:center">
           <button class="btn primary" onclick="location.hash='#/harvest'">Open harvest</button>
-          <button class="btn ghost" onclick="location.hash='#/settings'">Source setup</button>
+          <button class="btn ghost" onclick="location.hash='#/settings'">Check the portal</button>
         </div>
       </div>
     </div>`;
@@ -324,17 +325,17 @@ async function renderHarvest() {
   if (running) state.activeJob = running;
 
   const provIcon = {
-    fmcsa: '<path d="M3 21h18M5 21V7l7-4 7 4v14M9 9h.01M9 13h.01M9 17h.01M15 9h.01M15 13h.01M15 17h.01"/>',
+    dot_census: '<ellipse cx="12" cy="5" rx="8" ry="3"/><path d="M4 5v6c0 1.7 3.6 3 8 3s8-1.3 8-3V5"/><path d="M4 11v6c0 1.7 3.6 3 8 3s8-1.3 8-3v-6"/>',
     census_csv: '<path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8Z"/><path d="M14 2v6h6"/><path d="M8 13h8M8 17h5"/>',
   };
 
   $("#view").innerHTML = `
-    ${providers.every((p) => !p.available) ? `
-      <div class="banner warn">
-        <svg viewBox="0 0 24 24"><path d="M12 2 2 22h20L12 2Z"/><path d="M12 9v5M12 18h.01"/></svg>
-        <div><strong>No data source is configured yet.</strong> Add an FMCSA web key or drop a census CSV into
-        <span class="mono-inline">data/census/</span>. Setup instructions are on the Settings page.</div>
-      </div>` : ""}
+    <div class="banner ok" style="margin-bottom:14px">
+      <svg viewBox="0 0 24 24"><path d="M20 6 9 17l-5-5"/></svg>
+      <div><strong>No key needed.</strong> FMCSA's Company Census File is open federal data on the
+      US DOT portal, refreshed daily. A full sweep walks millions of registrations, so narrow it by
+      state if you want results in minutes rather than hours.</div>
+    </div>
 
     <div class="grid-2" style="margin-top:0">
       <div class="card">
@@ -382,6 +383,13 @@ async function renderHarvest() {
                 <input type="checkbox" id="hContinuous" />
                 <span class="track"></span>
                 <span class="label">Run continuously — loop the source for registry changes</span>
+              </label>
+            </div>
+            <div class="field full">
+              <label class="toggle">
+                <input type="checkbox" id="hActiveOnly" checked />
+                <span class="track"></span>
+                <span class="label">Active registrations only — applied to the portal query</span>
               </label>
             </div>
             <div class="field full">
@@ -504,6 +512,7 @@ async function startHarvest() {
       mode: $("#hMode").value,
       target_count: target ? Number(target) : null,
       continuous: $("#hContinuous").checked,
+      active_only: $("#hActiveOnly").checked,
       states: state.harvestStates,
       require_contact: $("#hRequireContact").checked,
     });
@@ -1219,52 +1228,60 @@ async function uploadCSV(file) {
 async function renderSettings() {
   const [s, diag] = await Promise.all([
     API.get("/api/settings"),
-    API.get("/api/fetch/fmcsa/diagnose").catch(() => null),
+    API.get("/api/fetch/dot/diagnose").catch(() => null),
   ]);
+
+  const parsed = diag && diag.data_updated_at ? new Date(diag.data_updated_at) : null;
+  const when = parsed && !Number.isNaN(parsed.getTime()) ? parsed : null;
+  const ageHours = when ? Math.round((Date.now() - when.getTime()) / 3.6e6) : null;
+  const fresh = ageHours !== null && ageHours <= 48;
 
   const diagRows = diag ? `
     <dl class="diag" style="margin-top:12px">
       <div class="diag-row"><dt>Status</dt><dd>${diag.ok
-        ? '<span class="pill green">Connected</span>'
-        : `<span class="pill red">${esc(diag.error || "Failed")}</span>`}</dd></div>
-      ${diag.latency_ms ? `<div class="diag-row"><dt>Latency</dt><dd>${diag.latency_ms} ms</dd></div>` : ""}
-      ${diag.records_returned ? `<div class="diag-row"><dt>Records in probe</dt><dd>${diag.records_returned}</dd></div>` : ""}
-      ${diag.sample_record ? `<div class="diag-row"><dt>Sample</dt><dd>${esc(diag.sample_record.company)} · ${esc(diag.sample_record.state)}</dd></div>` : ""}
-      ${diag.hint ? `<div class="diag-row"><dt>Next step</dt><dd style="color:var(--warn)">${esc(diag.hint)}</dd></div>` : ""}
+        ? '<span class="pill green">Reachable</span>'
+        : `<span class="pill red">${esc(diag.error || "Unreachable")}</span>`}</dd></div>
+      ${diag.latency_ms ? `<div class="diag-row"><dt>Round trip</dt><dd>${diag.latency_ms} ms</dd></div>` : ""}
+      ${diag.records_active ? `<div class="diag-row"><dt>Active carriers</dt><dd>${Number(diag.records_active).toLocaleString()}</dd></div>` : ""}
+      ${when ? `<div class="diag-row"><dt>File refreshed</dt><dd>${esc(relTime(when.toISOString()))}
+        ${fresh ? '<span class="pill green" style="margin-left:6px">fresh</span>' : '<span class="pill amber" style="margin-left:6px">stale</span>'}</dd></div>` : ""}
+      ${diag.sample_record ? `<div class="diag-row"><dt>Sample row</dt><dd>${esc(diag.sample_record.company)} · ${esc(diag.sample_record.state)}
+        ${diag.sample_record.has_phone ? "· phone" : ""}${diag.sample_record.has_email ? " · email" : ""}</dd></div>` : ""}
+      ${diag.hint ? `<div class="diag-row"><dt>Note</dt><dd style="color:var(--warn)">${esc(diag.hint)}</dd></div>` : ""}
     </dl>` : "";
 
   $("#view").innerHTML = `
     <div class="grid-2" style="margin-top:0">
       <div class="card">
         <div class="card-head">
-          <div><h3>FMCSA registry</h3><p>Free federal API — the authoritative carrier census</p></div>
-          <span class="pill ${s.fmcsa_key_set ? "green" : "amber"}">${s.fmcsa_key_set ? "Key set" : "No key"}</span>
+          <div><h3>US DOT Open Data</h3><p>FMCSA Company Census File — open federal data</p></div>
+          <span class="pill green">No key</span>
         </div>
         <div class="card-body">
           <p class="tiny muted" style="line-height:1.65;margin-bottom:12px">
-            The FMCSA publishes the motor carrier census at no cost. It carries the registry fields that
-            drive the scoring model — operating authority, out-of-service dates, MCS-150 filings, fleet
-            size — plus each carrier's published business phone number.
+            The Department of Transportation publishes FMCSA's Company Census File on its public
+            portal. It rebuilds daily from a 24-hour-old MCMIS database and needs no registration,
+            key or account — so there is nothing to configure here.
           </p>
           <div class="form-grid">
-            <div class="field full"><label>FMCSA_WEBKEY</label>
-              <input value="${s.fmcsa_key_set ? "configured" : ""}" placeholder="not set — add to .env" disabled /></div>
-            <div class="field full"><label>API base URL</label><input value="${esc(s.fmcsa_base_url)}" disabled /></div>
+            <div class="field full"><label>Dataset</label><input value="${esc(s.dot_dataset_id)} — Company Census File" disabled /></div>
+            <div class="field full"><label>Portal</label><input value="${esc(s.dot_base_url)}" disabled /></div>
           </div>
           ${diagRows}
           <div class="row-flex" style="margin-top:14px">
             <button class="btn ghost sm" onclick="navigate()">Re-test connection</button>
+            <a class="btn ghost sm" href="${esc(s.dot_dataset_url)}" target="_blank" rel="noopener">Open dataset</a>
           </div>
-          <ol class="tiny muted" style="line-height:1.85;margin:14px 0 0 16px">
-            <li>Register free at <span class="mono-inline">mobile.fmcsa.dot.gov/QCDevsite</span></li>
-            <li>Add <span class="mono-inline">FMCSA_WEBKEY=your-key</span> to <span class="mono-inline">.env</span></li>
-            <li>Restart, then start a harvest</li>
-          </ol>
+          <p class="tiny muted" style="margin-top:14px;line-height:1.6">
+            Unauthenticated reads are throttled by IP, so a sweep runs at one page per second and
+            backs off automatically when the portal pushes back. A free Socrata app token in
+            <span class="mono-inline">SOCRATA_APP_TOKEN</span> raises that ceiling and is never required.
+          </p>
         </div>
       </div>
 
       <div class="card">
-        <div class="card-head"><div><h3>Census CSV</h3><p>Keyless bulk source</p></div></div>
+        <div class="card-head"><div><h3>Census CSV</h3><p>Bulk fallback — a file you already have</p></div></div>
         <div class="card-body">
           <p class="tiny muted" style="line-height:1.65;margin-bottom:12px">
             Drop a carrier census extract into <span class="mono-inline">${esc(s.census_dir)}/</span> and it
@@ -1397,15 +1414,19 @@ async function refreshShell() {
 
 async function syncSource() {
   try {
-    const providers = await API.get("/api/fetch/providers");
-    const fmcsa = providers.find((p) => p.name === "fmcsa");
-    const live = fmcsa && fmcsa.available;
-    $("#sourceTitle").textContent = live ? "FMCSA live" : "Registry offline";
-    $("#sourceText").textContent = live
-      ? "Pulling real carrier records from the federal census."
-      : "Add an FMCSA key or a census CSV to start harvesting.";
-    $("#sourceDot").className = "dot " + (live ? "on" : "off");
-  } catch {}
+    const ds = await API.get("/api/fetch/dot/dataset");
+    $("#sourceTitle").textContent = "US DOT open data";
+    $("#sourceText").textContent = `FMCSA Company Census, rebuilt daily. No key required.`;
+    $("#sourceDot").className = "dot on";
+    if (ds && ds.dataset_id) {
+      $("#sourceText").textContent =
+        `Dataset ${ds.dataset_id} · FMCSA Company Census, rebuilt daily. No key required.`;
+    }
+  } catch {
+    $("#sourceTitle").textContent = "Portal unreachable";
+    $("#sourceText").textContent = "The DOT open data portal could not be reached.";
+    $("#sourceDot").className = "dot off";
+  }
 }
 
 (async function boot() {

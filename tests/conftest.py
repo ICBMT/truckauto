@@ -13,7 +13,8 @@ os.environ.update(
     AUTOMATION_ENABLED="false",
     ENABLE_DNS_CHECKS="false",       # deterministic: no network in unit tests
     ENVIRONMENT="development",
-    FMCSA_WEBKEY="",
+    DOT_BASE_URL="https://data.transportation.gov",
+    DOT_APP_TOKEN="",
     CENSUS_DIR=f"{_tmpdir}/census",
     API_KEY="",
 )

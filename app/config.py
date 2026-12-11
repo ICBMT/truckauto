@@ -8,7 +8,7 @@ from __future__ import annotations
 
 from pathlib import Path
 
-from pydantic import field_validator
+from pydantic import AliasChoices, Field, field_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 
@@ -22,7 +22,7 @@ class Settings(BaseSettings):
 
     # ---- core ----
     app_name: str = "TruckAuto"
-    version: str = "3.0.0"
+    version: str = "3.1.0"
     environment: str = "production"          # production | staging | development
     debug: bool = False
     host: str = "0.0.0.0"
@@ -36,15 +36,22 @@ class Settings(BaseSettings):
     db_max_overflow: int = 10
     db_echo: bool = False
 
-    # ---- data sources ----
-    fmcsa_webkey: str = ""
-    fmcsa_base_url: str = "https://mobile.fmcsa.dot.gov/qc/services"
-    fmcsa_timeout: float = 25.0
-    fmcsa_max_retries: int = 3
-    fmcsa_backoff_base: float = 1.5
-    fmcsa_rate_per_sec: float = 0.9            # requests/sec cap (API is throttled)
-    fmcsa_cache_ttl: int = 86400               # seconds
-    fmcsa_page_size: int = 50
+    # ---- data sources: US DOT Open Data Portal (Socrata) ----
+    # FMCSA's Company Census File is published as open federal data. No API key.
+    dot_base_url: str = "https://data.transportation.gov"
+    dot_dataset_id: str = "az4n-8mr2"           # Company Census File
+    # Optional free Socrata app token; never required. Accepted as either name so
+    # the documented SOCRATA_APP_TOKEN (and DOT_APP_TOKEN) both work.
+    dot_app_token: str = Field(
+        default="",
+        validation_alias=AliasChoices("DOT_APP_TOKEN", "SOCRATA_APP_TOKEN"),
+    )
+    dot_timeout: float = 40.0
+    dot_max_retries: int = 4
+    dot_backoff_base: float = 1.6
+    dot_rate_per_sec: float = 1.0                # portal throttles unauthenticated IPs
+    dot_cache_ttl: int = 3600                    # seconds a page stays reusable
+    dot_page_size: int = 2000                    # rows per request
 
     census_dir: Path = Path("data/census")
     census_max_file_mb: int = 2048
@@ -94,11 +101,18 @@ class Settings(BaseSettings):
             raise ValueError("workers must be >= 1")
         return v
 
-    @field_validator("fmcsa_rate_per_sec")
+    @field_validator("dot_rate_per_sec")
     @classmethod
     def _rate(cls, v: float) -> float:
         if v <= 0:
-            raise ValueError("fmcsa_rate_per_sec must be > 0")
+            raise ValueError("dot_rate_per_sec must be > 0")
+        return v
+
+    @field_validator("dot_page_size")
+    @classmethod
+    def _page_size(cls, v: int) -> int:
+        if not (1 <= v <= 50000):
+            raise ValueError("dot_page_size must be between 1 and 50000")
         return v
 
     @property
@@ -110,8 +124,13 @@ class Settings(BaseSettings):
         return self.database_url.startswith("sqlite")
 
     @property
-    def fmcsa_configured(self) -> bool:
-        return bool(self.fmcsa_webkey.strip())
+    def dot_dataset_url(self) -> str:
+        return f"{self.dot_base_url.rstrip('/')}/d/{self.dot_dataset_id}"
+
+    @property
+    def dot_app_token_set(self) -> bool:
+        """A Socrata app token is optional and only raises the throttle ceiling."""
+        return bool(self.dot_app_token.strip())
 
     @property
     def docs_url(self) -> str | None:

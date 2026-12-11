@@ -9,7 +9,7 @@ activation probability and a set of reasons.
 
 Modes
 -----
-harvest : pull *new* carriers from a provider (FMCSA, census CSV, or simulated).
+harvest : pull *new* carriers from a provider (US DOT census, or a census CSV).
 refresh : re-score carriers already in your database, re-pulling their registry status
           when a provider is available. This is what keeps old records honest.
 """
@@ -266,8 +266,12 @@ async def _run(job_id: int) -> None:
         return handle.stop_requested
 
     async def note(message: str) -> None:
+        """Log a line and surface it as the job's headline, so the UI never sits on 'Starting…'."""
         buf.add(message)
-        await _flush(force=False)
+        row = db.get(FetchJob, job_id)
+        if row is not None and row.status in ("queued", "running", "stopping"):
+            row.progress_note = message[:250]
+        await _flush(force=True)
 
     def _flush_sync(force: bool) -> None:
         job = db.get(FetchJob, job_id)

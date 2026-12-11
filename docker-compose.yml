@@ -26,7 +26,8 @@ services:
       PORT: 8000
       WORKERS: ${WORKERS:-2}
       LOG_LEVEL: INFO
-      FMCSA_WEBKEY: ${FMCSA_WEBKEY:-}
+      # Optional free Socrata token; the portal works without it.
+      SOCRATA_APP_TOKEN: ${SOCRATA_APP_TOKEN:-}
       CENSUS_DIR: /app/data/census
       ENABLE_DNS_CHECKS: "true"
     ports:
