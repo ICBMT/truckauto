@@ -20,6 +20,9 @@ def stats(db: Session = Depends(get_db)):
 
     tiers = dict(db.query(Carrier.risk_tier, func.count(Carrier.id)).group_by(Carrier.risk_tier).all())
     avg_activation = db.query(func.avg(Carrier.activation_probability)).scalar() or 0
+    avg_contactability = db.query(func.avg(Carrier.contactability_score)).scalar() or 0
+    email_live = db.query(Carrier).filter(Carrier.email_status == "deliverable").count()
+    phone_reachable = db.query(Carrier).filter(Carrier.answerability_score >= 50).count()
 
     total_loads = db.query(Load).count()
     active_loads = db.query(Load).filter(Load.status.in_(["available", "assigned", "in_transit"])).count()
@@ -43,6 +46,9 @@ def stats(db: Session = Depends(get_db)):
         stale_count=tiers.get("stale", 0),
         dead_count=tiers.get("dead", 0),
         avg_activation=round(float(avg_activation), 1),
+        avg_contactability=round(float(avg_contactability), 1),
+        email_live=email_live,
+        phone_reachable=phone_reachable,
         total_loads=total_loads,
         active_loads=active_loads,
         total_calls=total_calls,
@@ -72,7 +78,7 @@ def top_carriers(limit: int = 8, db: Session = Depends(get_db)):
     rows = (
         db.query(Carrier)
         .filter(Carrier.status == "active")
-        .order_by(Carrier.activation_probability.desc(), Carrier.answerability_score.desc())
+        .order_by(Carrier.contactability_score.desc(), Carrier.answerability_score.desc())
         .limit(limit).all()
     )
     return [{
@@ -81,6 +87,8 @@ def top_carriers(limit: int = 8, db: Session = Depends(get_db)):
         "availability": c.availability, "answerability_score": c.answerability_score,
         "activation_probability": c.activation_probability, "risk_tier": c.risk_tier,
         "phone_status": c.phone_status, "phone_type": c.phone_type,
+        "contactability_score": c.contactability_score, "best_channel": c.best_channel,
+        "email": c.email, "email_status": c.email_status,
     } for c in rows]
 
 

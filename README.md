@@ -1,218 +1,301 @@
-# TruckAuto 2.0 — Carrier Harvest & Contactability Engine
+# TruckAuto 3.0
 
-A dispatching workspace in Python that **continuously pulls carrier records** from a live data
-source and scores every phone number for whether it is still active and whether a human will
-answer — using offline logic, no paid APIs and no per-lookup cost.
+Carrier harvest and contactability engine for a truck-dispatch operation.
+
+It pulls real US motor-carrier records from the federal registry, scores every
+record on how likely you are to reach a decision-maker — by phone **or** email —
+and gives you a workable list instead of a spreadsheet graveyard.
+
+```
+FMCSA QCMobile / census CSV  →  offline phone + email analysis  →  contactability
+                                                                         ↓
+                                                    one ranked list, every channel
+```
+
+No paid verification services. No Twilio. No demo records. Everything runs locally.
+
+---
+
+## What it actually does
+
+**Harvest.** Pulls live carrier records from:
+- **FMCSA QCMobile** — the federal motor carrier census. Legal name, DBA, physical
+  address, published business phone, operating-authority status, out-of-service
+  dates, MCS-150 filing date, power units and driver counts. Free key, no card.
+- **Census CSV** — stream any FMCSA census extract (or your own list) from
+  `data/census/`. Works with no API key at all. Files stream row by row, so a
+  multi-gigabyte extract never loads into memory.
+
+Harvests run for as long as you want, in the background, with live progress:
+scanned / new / updated / skipped / errors, plus a streaming log. Continuous mode
+loops the source so registry changes keep flowing in.
+
+**Score.** Every record is evaluated the moment it lands:
+
+*Phone* — NANP structure (real area codes, N11 exchanges, the reserved 555-0100…0199
+test range, unassignable prefixes), line class (mobile / landline / VoIP / toll-free /
+IVR / pager / premium), number age with per-class reassignment decay, area-code vs.
+base-state mismatch, and shared-number detection.
+
+*Email* — syntax and RFC length rules, reserved TLDs, disposable providers, role
+inboxes (`dispatch@`, `info@`), free providers, near-miss domain typos (`gmial.com`),
+and MX/A record existence (cached, so a sweep is not a DNS flood).
+
+*Company* — operating authority, out-of-service orders, MCS-150 staleness (the
+mandated 24-month filing cycle), fleet size. A dead company scores dead no matter
+how healthy its phone number looks.
+
+*Your own data* — every logged call outcome re-weights that number. Three answers
+out of three calls beats any heuristic.
+
+The output is one number, **contactability**, and one honest label:
+
+| Score | Tier | Meaning |
+|---|---|---|
+| ≥ 60 | Reach now | Live route, healthy company, good odds of a human |
+| ≥ 35 | Worth a try | Some friction — shared line, old record, thin registry data |
+| ≥ 15 | Long shot | Low expected return |
+| < 15 | Don't contact | Dead company, or no working route |
+
+`best_channel` tells you whether to dial or write. Every carrier has a factor
+breakdown — the score is auditable, not a black box.
+
+**Contact.** Click-to-dial (`tel:`), `sms:`, and `mailto:` links. Log the outcome in
+one tap. Assign loads from a ranked carrier list.
+
+---
+
+## On "perfect accuracy"
+
+Perfect accuracy is not achievable, and any tool that promises it is lying to you:
+
+- The FMCSA census carries the carrier's **published business number**, not a
+  driver's cell. Many one-truck carriers list a landline, a fax, or a number that
+  was reassigned years ago.
+- Numbers are reassigned continuously. A 2016 census record has a meaningfully
+  different number owner in 2026 — that is modelled, not wished away.
+- There is no free, lawful way to prove over the internet that a human will answer
+  a phone. Carriers, spam labelling, and time of day all move the number.
+- Mailboxes are only partly knowable. MX records prove a domain accepts mail; they
+  say nothing about whether the mailbox exists or is read.
+
+So the app gives you what is actually measurable:
+
+- a **probability**, with the factors that produced it (never a guarantee),
+- a **confidence** value that reflects how much registry data backs the record,
+- **multi-channel routing** — when the phone is dead, the email is still a route,
+- **feedback loops** — your call outcomes overwrite every assumption.
+
+Landlines are explicitly accepted as a contact route: at a small carrier the owner
+often answers the shop line, and a landline that a human picks up beats a mobile
+that goes to voicemail.
+
+---
+
+## Quick start
+
+```bash
+python3 -m venv .venv && source .venv/bin/activate     # optional
+pip install -r requirements.txt
+cp .env.example .env
+python run.py
+```
+
+Open <http://localhost:8000>. The UI shows an empty pipeline and tells you to pick
+a source — because there is no demo data to hide behind.
+
+### 1. Get a free FMCSA key (recommended)
+
+1. Register at <https://mobile.fmcsa.dot.gov/QCDevsite/> — instant, free, no card.
+2. Put `FMCSA_WEBKEY=your-key` in `.env`.
+3. Restart, then open **Settings → FMCSA registry**. The connection probe reports
+   HTTP status, latency and a sample record, so a bad key is obvious in seconds.
+4. **Harvest → Start**.
+
+### 2. Or use a census CSV (no key at all)
+
+Download a carrier census extract, drop it in `data/census/`, then
+**Harvest → Census CSV → Start**. Column names are matched case-insensitively;
+see `data/census/README.md` for the alias table.
+
+### 3. Or import your own book of business
+
+**Import** → drop a CSV → every row is scored on arrival.
+
+---
+
+## Production deployment
+
+### Docker Compose (Postgres + app)
+
+```bash
+export FMCSA_WEBKEY=your-key
+export POSTGRES_PASSWORD=$(openssl rand -hex 16)
+docker compose up -d --build
+docker compose logs -f app
+```
+
+The app waits for Postgres to report healthy, runs schema migrations on boot, and
+serves on `:8000`. `GET /healthz` (liveness) and `GET /readyz` (readiness: database,
+schema, provider config) are wired to the container `HEALTHCHECK`.
+
+### Bare metal / systemd
 
 ```bash
 pip install -r requirements.txt
-python seed.py     # optional: 70 demo carriers so the UI isn't empty
-python run.py      # http://localhost:8000
+python scripts/migrate.py          # idempotent; prints "schema is already up to date"
+python run.py --workers 4          # gunicorn-style multi-worker via uvicorn
+```
+
+**SQLite vs Postgres.** SQLite is the zero-config default and is fine for single-user
+use with `WORKERS=1`. Use Postgres for anything multi-user or multi-worker —
+harvest jobs and the scheduler are in-process, so with N workers you would run N
+schedulers. Compose sets the pool, `check_same_thread`, and WAL appropriately.
+
+### Production checklist
+
+- [ ] `ENVIRONMENT=production`, `DEBUG=false`
+- [ ] `LOG_JSON=true` so logs are machine-parseable
+- [ ] `ENABLE_DOCS=false` on a public URL
+- [ ] `API_KEY=<random>` if the instance is internet-facing (write routes then
+      require `X-API-Key`)
+- [ ] `CORS_ORIGINS` set only if the UI is served from another origin
+- [ ] Postgres, not SQLite, if more than one user
+- [ ] Reverse proxy with TLS in front (Caddy / nginx / Traefik)
+- [ ] `AUTOMATION_ENABLED=true` so number-age decay stays current
+- [ ] Backups of the database — the call history is the moat
+
+---
+
+## Configuration
+
+Everything is environment-driven and validated at boot: an invalid port or
+environment name fails immediately instead of at 2am inside a job. Full annotated
+list in `.env.example`.
+
+| Variable | Default | Purpose |
+|---|---|---|
+| `DATABASE_URL` | `sqlite:///./truckauto.db` | Any SQLAlchemy URL, incl. Postgres |
+| `FMCSA_WEBKEY` | — | Free QCMobile key; enables the live source |
+| `CENSUS_DIR` | `data/census` | Folder scanned for census CSVs |
+| `FMCSA_RATE_PER_SEC` | `0.9` | Outbound request cap |
+| `FMCSA_CACHE_TTL` | `86400` | Seconds a response stays reusable |
+| `ENABLE_DNS_CHECKS` | `true` | MX verification for email |
+| `ACCEPT_LANDLINES` | `true` | Treat landlines as a valid route |
+| `AUTOMATION_ENABLED` | `true` | Periodic re-score |
+| `LOG_JSON` | `false` | Structured JSON logs |
+| `API_KEY` | — | Shared secret required on write routes |
+
+---
+
+## API
+
+Interactive docs at `/docs` when `ENABLE_DOCS=true`.
+
+| Method | Path | Purpose |
+|---|---|---|
+| `GET` | `/healthz`, `/readyz` | Liveness / readiness |
+| `GET` | `/api/dashboard/stats` | Counts, tiers, averages, email/phone reach |
+| `GET` | `/api/carriers` | Filter by tier, channel, email status, state, equipment, query |
+| `POST` | `/api/carriers` | Create + score immediately |
+| `GET` | `/api/carriers/{id}/risk` | Full factor breakdown, phone + email analysis |
+| `POST` | `/api/carriers/{id}/verify` | Re-score one carrier |
+| `GET` | `/api/carriers/export.csv` | Multi-channel export |
+| `POST` | `/api/carriers/import` | CSV upload |
+| `POST` | `/api/calls` | Log an outcome (re-weights the score) |
+| `GET` | `/api/loads/match` | Ranked carriers for a load |
+| `GET` | `/api/fetch/providers` | Available sources + why one is unavailable |
+| `GET` | `/api/fetch/fmcsa/diagnose` | Live connection probe with a fix hint |
+| `POST` | `/api/fetch/jobs` | Start a harvest (`continuous`, `target_count`, states) |
+| `GET` | `/api/fetch/jobs/{id}` | Progress, counts, streaming log |
+| `POST` | `/api/fetch/jobs/{id}/stop` | Graceful stop |
+
+```bash
+curl -s localhost:8000/api/fetch/fmcsa/diagnose | jq
+curl -s -X POST localhost:8000/api/fetch/jobs \
+  -H 'content-type: application/json' \
+  -d '{"provider":"fmcsa","mode":"harvest","target_count":500,"continuous":true}' | jq
 ```
 
 ---
 
-## The honest version of "numbers guaranteed not to go to voicemail"
+## Compliance — read this before you dial
 
-That guarantee is not buyable. What *is* achievable — and what this app does — is estimating, per
-number, three separate probabilities from evidence rather than vibes:
+The app gives you numbers; the law governs what you may do with them.
 
-| Metric | Question it answers |
-|---|---|
-| **Company alive** | Is this carrier still a going concern? |
-| **Number active** | Is this number still assigned to them, or disconnected / reassigned? |
-| **Answers phone** | If it rings, will a human pick up? |
-| **Dial decision** | Call now · Worth a call · Long shot · Don't dial |
+- **TCPA.** Cold-calling a US mobile number without prior express consent carries
+  statutory damages of **$500–$1,500 per call**. Business landlines are treated
+  differently from mobiles. Check the number class before you call — the app tells
+  you (`phone_type`).
+- **DNC.** Scrub against the National Do Not Call Registry before any outbound
+  campaign, and honour internal opt-outs. There is no bulk DNC lookup here; that is
+  a paid data service and a legal question, not a code question.
+- **Calling times.** 8am–9pm in the *called party's* local time. The app stores the
+  carrier's state and the phone's area code, so you can infer the timezone.
+- **Identification.** Say who you are and why you are calling. Log it.
+- **No scraping of personal cell numbers.** This tool reads published business
+  contacts from a public federal registry. It does not buy, guess, or harvest
+  personal mobile numbers, and it should not be pointed at any such list.
+- **CAN-SPAM** applies to the email channel: real physical address, working opt-out,
+  honest subject lines.
 
-Every number carries an explainable factor list. Open any carrier and you see exactly which signals
-pushed the score up or down — no black box.
+The **Import** page repeats the warning next to the upload control, because that is
+where a bought list would enter.
 
-## How "is this number dead?" is actually decided
+---
 
-### 1. Structural validation (catches fake and malformed data outright)
+## Development
 
-Runs offline against the full NANP numbering plan via `phonenumbers` (Google's libphonenumber data):
-
-- impossible area codes, unassigned exchanges, wrong digit counts
-- **N11 service codes** (211/311/411/511/611/711/811/911) — never subscriber numbers
-- **555-01XX** — permanently reserved for fictional use, appears in fake lead lists constantly
-- **958/959** exchanges — reserved by NANPA for test numbers
-- fabricated patterns: `428-0000`, `428-1234`, `222-2222`, palindromes, repeated-digit density
-
-Any of these is a hard block: activation drops to 0, tier is **Don't dial**.
-
-### 2. Carrier-registry health (the "company shut down" signal)
-
-| Signal | Effect |
-|---|---|
-| Operating authority **revoked** / out of service | ×0.12 — cannot legally haul |
-| Operating authority **inactive** | ×0.42 |
-| **Out-of-service date** on file | ×0.55 — most never resume |
-| **MCS-150** older than 24 months | exponential decay; filings are mandatory every 24 months, so years behind means dormant or defunct |
-| **0 power units and 0 drivers** | ×0.62 — paper authority, won't answer a dispatch call |
-| Single truck | small boost — the driver personally answers |
-
-### 3. Number-reassignment decay (the "unactivated number" signal)
-
-A phone number is not permanently attached to a business. When a company closes, its numbers go
-back in the pool and get reassigned. We model this as a survival curve:
-
-```
-P(still theirs) = exp(-λ × years_since_last_confirmed)
+```bash
+make test        # 75 tests: scoring matrix, email analyser, FMCSA client, HTTP surface
+make lint        # pyflakes
+make dev         # auto-reload on :8000
+make migrate     # apply additive migrations
 ```
 
-with λ tuned per line class — mobile 5 %/yr, landline 13 %/yr, VoIP 18 %/yr (a closed business
-surrenders VoIP numbers immediately). A number last confirmed 4 years ago on a landline is around
-40 % likely to belong to somebody else by now.
+Tests never touch the network: the FMCSA client is exercised through
+`httpx.MockTransport`, and DNS checks are disabled so the "unverified but usable"
+path is what gets covered.
 
-### 4. Subscription-anomaly checks
-
-- **Area-code mismatch** — the number's NPA serves Texas but the carrier is registered in Ohio:
-  usually a recycled or ported number.
-- **Shared number** — the same number on 3+ carrier records is a dispatch service or a factoring
-  line, not the driver you want.
-
-### 5. Your own call history (the strongest signal of all)
-
-Log a call outcome and the engine retrains that number instantly:
-
-- `disconnected` → activation collapses, tier becomes **Don't dial**
-- `answered` → score rises, factors recorded
-- repeated voicemail → answerability falls while activation holds (the line is live, nobody picks up)
-
-Two logged calls beat any heuristic. This is the loop that makes the list sharper every week.
-
-## Continuous harvesting
-
-The **Harvest** page runs a job against a data source and keeps going until you stop it.
-
-| Source | What it is | Key needed |
-|---|---|---|
-| **FMCSA QCMobile** | Live US motor-carrier census: legal name, **published business phone**, authority status, out-of-service dates, MCS-150 dates, fleet size | Free web key |
-| **Census CSV** | Streams any census extract you drop into `data/census/` — multi-hundred-MB files fine | None |
-| **Simulated feed** | Synthetic records, clearly badged `SIMULATED` in the UI | None |
-
-Run settings:
-
-- **Stop after N carriers** — or leave blank to run until you press Stop
-- **Continuous mode** — loops the source, so registry changes get picked up on every pass
-- **State filter** — restrict to the lanes you actually run
-- **Refresh mode** — re-scores carriers already in your database instead of pulling new ones
-
-Progress streams into a live counter and console while it runs. Records are deduped by DOT number,
-then by E.164 phone, then merged — re-running a harvest refreshes registry fields without
-duplicating carriers or overwriting your notes.
-
-### Enabling the live FMCSA source
-
-1. Register (free, instant) at <https://mobile.fmcsa.dot.gov/QCDevsite/>
-2. Add to `.env`: `FMCSA_WEBKEY=your-key`
-3. Restart, open **Harvest**, pick *FMCSA QCMobile (live registry)*
-
-The FMCSA census contains **business** numbers published in a public government registry. It does
-not contain driver cell phones, and this app does not scrape. That distinction is what keeps you
-on the right side of TCPA.
-
-## Configuration
-
-```ini
-DATABASE_URL=sqlite:///./truckauto.db
-HOST=0.0.0.0
-PORT=8000
-
-FMCSA_WEBKEY=                     # free key -> live registry harvest
-FMCSA_BASE_URL=https://mobile.fmcsa.dot.gov/qc/services
-CENSUS_DIR=data/census            # drop CSV extracts here
-
-AUTOMATION_ENABLED=true
-RESCORE_INTERVAL_HOURS=6          # re-score everything on a timer
-
-COMPANY_NAME=TruckAuto Dispatch
-DISPATCHER_NAME=Dispatch Team
-```
-
-Nothing is sent to a third party. The risk engine is pure local computation; the only outbound
-traffic is the harvest request itself, to the source you choose.
-
-For production, point `DATABASE_URL` at PostgreSQL (`postgresql+psycopg://…`). Schema upgrades for
-existing databases are applied automatically on startup.
-
-## Feature map
-
-**Harvest** — three sources, continuous or bounded runs, live progress, per-run history and logs.
-
-**Carriers** — scored table with activation meters, tier filters, state/equipment filters, sorting
-by activation / answer odds / company health / recency. Detail drawer shows the full factor
-breakdown, registry record, and call timeline.
-
-**Loads** — post freight, then assign from carriers ranked by dial-worthiness for that equipment.
-
-**Call Log** — seven outcomes; each one feeds the model.
-
-**Import** — drag-and-drop CSV with header-alias detection and E.164 dedupe; optional registry
-columns (`authority_status`, `mcs150_date`, `power_units`) sharpen the score.
-
-**Dashboard** — risk distribution, average activation, best calls right now.
-
-## API
-
-| Method | Path | Purpose |
-|---|---|---|
-| GET | `/api/fetch/providers` | Available sources and whether they're configured |
-| POST | `/api/fetch/jobs` | Start a harvest (`provider`, `mode`, `target_count`, `continuous`, `states`) |
-| GET | `/api/fetch/jobs/{id}` | Live status, counters and log |
-| POST | `/api/fetch/jobs/{id}/stop` | Stop a run |
-| POST | `/api/fetch/rescore` | Re-score every carrier |
-| GET | `/api/fetch/stats` | Totals by source and tier |
-| GET/POST | `/api/carriers` | List (filters incl. `risk_tier`, `sort`) / create |
-| GET | `/api/carriers/{id}/risk` | Full factor breakdown + phone analysis |
-| POST | `/api/carriers/{id}/verify` | Re-run the engine on one carrier |
-| GET | `/api/carriers/export.csv` | Export incl. activation, tier and reasons |
-| GET/POST | `/api/loads` · `/api/loads/match` | Freight and matching |
-| GET/POST | `/api/calls` | Call log |
-| GET | `/api/dashboard/stats` · `/risk-breakdown` | Aggregates |
-
-## Layout
+### Layout
 
 ```
 app/
-  main.py                    FastAPI app, lifespan, automation loop
-  database.py                engine, sessions, in-place schema migration
-  models.py                  Carrier · Load · CallLog · FetchJob · Setting
+  config.py              validated settings singleton
+  logging_setup.py       JSON/console logging + request ids
+  middleware.py          request context, security headers, optional API key
+  main.py                lifespan, health, SPA fallback
+  models.py              ORM (carriers, loads, calls, jobs)
+  database.py            engine, additive migrations, healthcheck
+  schemas.py             request/response contracts
+  routers/               carriers, loads, calls, fetch, dashboard, settings
   services/
-    nanp.py                  NANP structure + pattern analysis (offline)
-    risk.py                  Contactability engine — the scoring model
-    phone_verification.py    Facade over nanp + risk
-    jobs.py                  Continuous harvest runner + ingestion
-    scheduler.py             Periodic re-scoring
-    providers/
-      base.py                Provider contract + record normalization
-      fmcsa.py               Live FMCSA QCMobile client
-      census_csv.py          Streaming census CSV reader
-      simulated.py           Labelled synthetic feed
-  static/                    index.html · css/app.css · js/app.js  (no build step)
-data/census/                 CSV drop folder (+ fabricated SAMPLE file)
-seed.py                      Demo data through the real pipeline
-tests/test_api.py            45 tests
+    nanp.py              offline phone structure + line class
+    email_verify.py      deliverability analysis
+    risk.py              contactability engine (pure functions)
+    jobs.py              harvest runner, scoring pipeline
+    providers/           fmcsa (live), census_csv (bulk)
+  static/                index.html, css/app.css, js/app.js
+scripts/migrate.py       idempotent schema upgrade
+tests/                   75 tests
 ```
 
-## Tests
+### Adding a data source
 
-```bash
-python -m pytest tests -q     # 45 passed
-```
+Subclass `BaseProvider`, decorate with `@register`, implement `stream()`, import it
+in `app/services/providers/__init__.py`. Return dicts with the canonical keys from
+`base.normalize_record` and it will be scored, filtered and displayed like any
+other record.
 
-Covers NANP validation and pattern detection, every risk factor (revoked authority, stale census,
-number-age decay, shared numbers, area-code mismatch, call history), the harvest runner
-(start / stop / target / refresh), load assignment lifecycle, and dashboard math.
+---
 
-## Compliance
+## Known limits
 
-Import and call only data you have a lawful basis to contact: your own book of business, referrals,
-opt-ins, or published business lines. US cold-calls to mobile numbers without consent carry
-statutory damages of **$500–$1,500 per call** under the TCPA. Scrub against the National DNC
-Registry and state lists before any campaign, and honour opt-outs immediately
-(set a carrier's status to `do_not_contact` and exclude them on export).
-
-`seed.py` and `data/census/SAMPLE-census.csv` generate **fabricated** carriers for demonstration.
-They are not real people and must never be dialled. Run `rm truckauto.db` before importing real data.
+- **The FMCSA key is per-endpoint.** Some keys are scoped to specific endpoints; if
+  `diagnose` reports a 403 with a valid key, check the key's entitled services.
+- **No phone-to-person verification without a paid API.** Whether a human answers is
+  a probability, not a fact — the user's own call log is what makes it accurate.
+- **Email deliverability is MX-level.** Mailbox existence needs an SMTP probe, which
+  most providers block and which tends to get sender IPs blocklisted. Not attempted.
+- **Numbers are US/NANP only.** NANP structure analysis needs a real area-code map;
+  international numbers pass through as unscored.

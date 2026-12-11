@@ -1,7 +1,7 @@
-import os
 from fastapi import APIRouter, Depends
 from sqlalchemy.orm import Session
 
+from app.config import settings
 from app.database import get_db
 from app.models import Setting
 from app.services.providers.census_csv import CENSUS_DIR
@@ -12,16 +12,21 @@ router = APIRouter(prefix="/api/settings", tags=["settings"])
 @router.get("")
 def get_settings(db: Session = Depends(get_db)):
     rows = {r.key: r.value for r in db.query(Setting).all()}
-    fmcsa_key = bool(os.getenv("FMCSA_WEBKEY", "").strip())
+    fmcsa_key = settings.fmcsa_configured
     files = sorted(p.name for p in CENSUS_DIR.glob("*.csv")) if CENSUS_DIR.exists() else []
     return {
-        "company_name": rows.get("company_name") or os.getenv("COMPANY_NAME", "TruckAuto Dispatch"),
-        "dispatcher_name": rows.get("dispatcher_name") or os.getenv("DISPATCHER_NAME", "Dispatch Team"),
+        "company_name": rows.get("company_name") or settings.company_name,
+        "dispatcher_name": rows.get("dispatcher_name") or settings.dispatcher_name,
         "fmcsa_key_set": fmcsa_key,
-        "fmcsa_base_url": os.getenv("FMCSA_BASE_URL", "https://mobile.fmcsa.dot.gov/qc/services"),
+        "fmcsa_base_url": settings.fmcsa_base_url,
         "census_dir": str(CENSUS_DIR),
         "census_files": files,
-        "automation_enabled": os.getenv("AUTOMATION_ENABLED", "true").lower() in ("1", "true", "yes"),
+        "automation_enabled": settings.automation_enabled,
+        "enable_dns_checks": settings.enable_dns_checks,
+        "accept_landlines": settings.accept_landlines,
+        "accept_toll_free": settings.accept_toll_free,
+        "environment": settings.environment,
+        "version": settings.version,
         "settings": rows,
     }
 

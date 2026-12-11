@@ -26,6 +26,7 @@ from sqlalchemy.orm import Session
 from app.database import SessionLocal
 from app.models import Carrier, FetchJob, CallLog
 from app.services.nanp import analyze
+from app.services.email_verify import analyze as analyze_email
 from app.services.risk import evaluate, apply as apply_risk
 from app.services.providers import get_provider, normalize_record
 
@@ -119,13 +120,27 @@ def _history_for(db: Session, carrier: Carrier, shared: dict[str, int]) -> dict:
 
 
 def score_carrier(db: Session, carrier: Carrier, shared: dict[str, int] | None = None) -> dict:
-    """Analyse + risk-score one carrier in place. Returns the risk dict."""
+    """Analyse + risk-score one carrier in place across every contact channel."""
     if shared is None:
         shared = _shared_phone_index(db)
+
     analysis = analyze(carrier.phone) if carrier.phone else analyze("")
+    email = analyze_email(carrier.email) if carrier.email else None
     history = _history_for(db, carrier, shared)
-    result = evaluate(carrier, analysis, history)
+
+    result = evaluate(carrier, analysis, history, email=email)
     apply_risk(carrier, analysis, result)
+
+    # Persist the email channel detail alongside the phone verdict.
+    if email is not None:
+        carrier.email_status = email.status
+        carrier.email_score = email.score
+        carrier.email_detail = json.dumps(email.to_dict())
+    else:
+        carrier.email_status = "none"
+        carrier.email_score = 0
+        carrier.email_detail = "[]"
+
     if not carrier.phone_e164:
         carrier.phone_status = "invalid" if not carrier.phone else carrier.phone_status
     return result.to_dict()
@@ -166,7 +181,8 @@ def ingest(db: Session, raw: dict, shared: dict[str, int], params: dict) -> str:
     """Insert or refresh one carrier. Returns created|updated|skipped."""
     rec = normalize_record(raw)
 
-    if params.get("require_phone", True) and not rec["phone"]:
+    requires_contact = params.get("require_contact", params.get("require_phone", True))
+    if requires_contact and not rec["phone"] and not rec["email"]:
         return "skipped"
 
     wanted_states = [s.upper() for s in (params.get("states") or []) if s]
@@ -174,6 +190,7 @@ def ingest(db: Session, raw: dict, shared: dict[str, int], params: dict) -> str:
         return "skipped"
 
     analysis = analyze(rec["phone"]) if rec["phone"] else analyze("")
+    email_analysis = analyze_email(rec["email"]) if rec["email"] else None
     rec["phone_e164"] = analysis.e164
 
     existing = _find_existing(db, rec)
@@ -189,8 +206,12 @@ def ingest(db: Session, raw: dict, shared: dict[str, int], params: dict) -> str:
             existing.phone = rec["phone"]
             existing.phone_e164 = rec["phone_e164"]
         existing.last_fetched_at = datetime.utcnow()
-        result = evaluate(existing, analysis, _history_for(db, existing, shared))
+        result = evaluate(existing, analysis, _history_for(db, existing, shared), email=email_analysis)
         apply_risk(existing, analysis, result)
+        if email_analysis is not None:
+            existing.email_status = email_analysis.status
+            existing.email_score = email_analysis.score
+            existing.email_detail = json.dumps(email_analysis.to_dict())
         return "updated"
 
     carrier = Carrier(
@@ -220,8 +241,12 @@ def ingest(db: Session, raw: dict, shared: dict[str, int], params: dict) -> str:
     db.add(carrier)
     db.flush()
 
-    result = evaluate(carrier, analysis, _history_for(db, carrier, shared))
+    result = evaluate(carrier, analysis, _history_for(db, carrier, shared), email=email_analysis)
     apply_risk(carrier, analysis, result)
+    if email_analysis is not None:
+        carrier.email_status = email_analysis.status
+        carrier.email_score = email_analysis.score
+        carrier.email_detail = json.dumps(email_analysis.to_dict())
     if analysis.e164:
         shared[analysis.e164] = shared.get(analysis.e164, 0) + 1
     return "created"

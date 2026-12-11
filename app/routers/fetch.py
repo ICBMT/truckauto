@@ -13,12 +13,12 @@ router = APIRouter(prefix="/api/fetch", tags=["harvest"])
 
 
 class JobCreate(BaseModel):
-    provider: str = "simulated"
+    provider: str = "fmcsa"
     mode: str = "harvest"               # harvest | refresh
     target_count: Optional[int] = Field(default=None, ge=1, le=500000)
     continuous: bool = False
     states: list[str] = []
-    require_phone: bool = True
+    require_contact: bool = True
     page_size: int = 50
     delay_seconds: Optional[float] = None
     loop_delay_seconds: float = 5
@@ -69,6 +69,14 @@ def _provider_info(name: str) -> dict:
     }
 
 
+@router.get("/fmcsa/diagnose")
+async def fmcsa_diagnose():
+    """Live probe of the FMCSA API — run this first when a harvest looks empty."""
+    from app.services.providers.fmcsa import FMCSAProvider
+    provider = FMCSAProvider()
+    return await provider.diagnose()
+
+
 @router.get("/providers")
 async def list_providers():
     out = []
@@ -90,7 +98,7 @@ async def create_job(payload: JobCreate, db: Session = Depends(get_db)):
 
     params = {
         "states": [s.upper() for s in payload.states if s],
-        "require_phone": payload.require_phone,
+        "require_contact": payload.require_contact,
         "page_size": payload.page_size,
         "file": payload.file,
         "seed": payload.seed,
@@ -167,12 +175,19 @@ def rescore(db: Session = Depends(get_db)):
 @router.get("/stats")
 def harvest_stats(db: Session = Depends(get_db)):
     from sqlalchemy import func
-    tiers = dict(db.query(Carrier.risk_tier, func.count(Carrier.id)).group_by(Carrier.risk_tier).all())
-    sources = dict(db.query(Carrier.source, func.count(Carrier.id)).group_by(Carrier.source).all())
-    running = db.query(FetchJob).filter(FetchJob.status.in_(["running", "stopping", "queued"])).count()
+
+    def group(column):
+        return {k or "unknown": v for k, v in
+                db.query(column, func.count(Carrier.id)).group_by(column).all()}
+
+    running = db.query(FetchJob).filter(
+        FetchJob.status.in_(["running", "stopping", "queued"])
+    ).count()
     return {
-        "tiers": {k or "unknown": v for k, v in tiers.items()},
-        "sources": {k or "unknown": v for k, v in sources.items()},
+        "tiers": group(Carrier.risk_tier),
+        "sources": group(Carrier.source),
+        "channels": group(Carrier.best_channel),
+        "email_status": group(Carrier.email_status),
         "active_jobs": running,
         "total": db.query(Carrier).count(),
     }

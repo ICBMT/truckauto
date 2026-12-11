@@ -64,6 +64,11 @@ class CarrierOut(CarrierBase):
     risk_tier: str = "unknown"
     risk_confidence: int = 0
     activation_band: str = "inactive"
+    contactability_score: int = 0
+    best_channel: str = ""
+    email_status: str = "unknown"
+    email_score: int = 0
+    email_detail: str = "[]"
     risk_reasons: str = "[]"
     external_id: str = ""
     source_detail: str = ""
@@ -162,6 +167,9 @@ class DashboardStats(BaseModel):
     verified_numbers: int
     unverified_numbers: int
     invalid_numbers: int
+    avg_contactability: float = 0.0
+    email_live: int = 0
+    phone_reachable: int = 0
     callable_count: int = 0
     caution_count: int = 0
     stale_count: int = 0

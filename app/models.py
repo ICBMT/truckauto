@@ -31,6 +31,13 @@ class Carrier(Base):
     risk_tier = Column(String(16), default="unknown", index=True)
     risk_confidence = Column(Integer, default=0)
     activation_band = Column(String(16), default="inactive", index=True)
+    contactability_score = Column(Integer, default=0, index=True)
+    best_channel = Column(String(16), default="", index=True)
+
+    # ---- email channel ----
+    email_status = Column(String(16), default="unknown", index=True)
+    email_score = Column(Integer, default=0)
+    email_detail = Column(Text, default="[]")
     risk_reasons = Column(Text, default="[]")
 
     # ---- carrier registry (FMCSA census) fields ----

@@ -49,30 +49,42 @@ ANNUAL_CHURN = {
     "shared_cost": 0.10,
 }
 
-# P(answered | reached a live line, by line class)
+# P(a human answers | the line is live), by line class.
+#
+# A landline at a small carrier is typically answered by whoever is in the office —
+# often the owner. It is not a worse contact than a mobile, it is a different one,
+# so it carries a modest discount rather than a penalty. Toll-free lines are the only
+# class we treat as near-useless, because they always land in a phone tree.
 ANSWER_LINE_FACTOR = {
     "mobile": 0.95,
-    "fixed_or_mobile": 0.72,
-    "unknown": 0.55,
-    "landline": 0.50,
-    "voip": 0.42,
-    "uan": 0.30,
-    "toll_free": 0.22,
+    "fixed_or_mobile": 0.80,
+    "unknown": 0.62,
+    "landline": 0.74,
+    "voip": 0.64,
+    "uan": 0.38,
+    "toll_free": 0.26,
     "pager": 0.12,
     "premium": 0.05,
     "personal": 0.08,
     "voicemail": 0.04,
-    "shared_cost": 0.25,
+    "shared_cost": 0.30,
 }
+
+# A deliverable mailbox is not the same as a human reading it. This is the channel
+# conversion factor applied on top of raw deliverability, so an email route never
+# reads as a certainty. A shared `dispatch@` inbox is read by fewer decision-makers
+# than a named mailbox.
+EMAIL_REACH_NAMED = 0.85
+EMAIL_REACH_ROLE = 0.70
 
 # Tiers are keyed on the joint probability of reaching a human
 # (P(number still live) x P(answered | live)), because that is the decision the
 # dispatcher is actually making: do I spend the next five minutes on this number?
 TIERS = [
-    (60, "callable", "Call now", "Live number, healthy carrier, good odds of a human."),
-    (35, "caution", "Worth a call", "Mixed signals — real, but expect voicemail or a gatekeeper."),
+    (60, "callable", "Reach now", "Live contact route, healthy carrier, good odds of a human."),
+    (35, "caution", "Worth a try", "Mixed signals — real, but expect voicemail or a gatekeeper."),
     (15, "stale", "Long shot", "Aging record or weak line type — low expected return."),
-    (0, "dead", "Don't dial", "Strong failure signals — dead company, bad number, or known disconnect."),
+    (0, "dead", "Don't contact", "Strong failure signals — dead company or no working route."),
 ]
 
 # Interpretation bands for the separate "is this number still active" probability.
@@ -144,6 +156,9 @@ class RiskResult:
     activation: int = 0
     answerability: int = 0
     company_alive: int = 0
+    email_score: int = 0
+    contactability: int = 0
+    best_channel: str = ""
     confidence: int = 0
     tier: str = "dead"
     tier_label: str = "Unknown"
@@ -194,9 +209,10 @@ def _company_health(carrier, factors: list[Factor]) -> tuple[float, int]:
     oos = _get(carrier, "oos_date", "") or ""
     if oos:
         factors.append(Factor("oos", "Out of service",
-                              f"Carrier was placed out of service ({oos}). Most never resume.",
-                              -30, "critical"))
-        alive *= 0.55
+                              f"Carrier was placed out of service ({oos}). An OOS order bars it from "
+                              f"hauling, so there is no load to offer until it is reinstated.",
+                              -50, "critical"))
+        alive *= 0.15
         confidence += 10
 
     mcs_months = _months_since(_get(carrier, "mcs150_date"))
@@ -325,12 +341,18 @@ def _history_factor(history: dict, factors: list[Factor]) -> float:
             f"{voicemail} to voicemail. Your own data beats any heuristic.",
             int((rate - 0.5) * 40),
             "good" if rate >= 0.6 else "warn" if rate < 0.35 else "info"))
-        return 0.55 + 0.45 * rate
+        return min(1.15, 0.55 + 0.60 * rate)
     return 1.0
 
 
-def evaluate(carrier, analysis: PhoneAnalysis, history: dict | None = None) -> RiskResult:
-    """Score one carrier + its phone analysis. Pure function, no DB access."""
+def evaluate(carrier, analysis: PhoneAnalysis, history: dict | None = None,
+             email=None) -> RiskResult:
+    """Score one carrier. Pure function, no DB access.
+
+    `email` is an optional EmailAnalysis. When present, the final tier is driven by
+    contactability across *all* channels, not by the phone alone — a carrier with a
+    dead mobile but a live named inbox is still worth contacting.
+    """
     history = history or {}
     factors: list[Factor] = []
 
@@ -353,10 +375,12 @@ def evaluate(carrier, analysis: PhoneAnalysis, history: dict | None = None) -> R
                               +12, "good"))
     elif analysis.line == "landline":
         factors.append(Factor("line", "Line type",
-                              "Landline — often an office or a voicemail box after hours.", -10, "info"))
+                              "Landline — a real business line. At a small carrier this is usually "
+                              "answered by the owner or dispatcher.", -2, "info"))
     elif analysis.line == "voip":
         factors.append(Factor("line", "Line type",
-                              "VoIP — commonly a softphone, call-menu, or spam-screened line.", -16, "warn"))
+                              "VoIP — a working business line, though sometimes fronted by a menu.",
+                              -6, "info"))
 
     structural = analysis.plausibility / 100.0
     activation = company * integrity * structural
@@ -372,9 +396,42 @@ def evaluate(carrier, analysis: PhoneAnalysis, history: dict | None = None) -> R
     answerability = activation * line_factor * hist_factor
     answerability = max(0.0, min(1.0, answerability))
 
-    tier_key, tier_label, tier_detail = "dead", "Don't dial", ""
+    # ---- cross-channel contactability -------------------------------------------
+    # The phone path already carries company health inside `activation`. The email
+    # path must be gated by it too: a revoked authority has no working inbox, however
+    # healthy the domain looks.
+    if email is not None and email.reachable:
+        reach_factor = EMAIL_REACH_ROLE if email.role_account else EMAIL_REACH_NAMED
+        email_score = int(round(email.score * company * reach_factor))
+    else:
+        email_score = 0
+    if email is not None and email.reachable:
+        if email.role_account:
+            factors.append(Factor("email", "Email channel",
+                                  f"Live mailbox at {email.domain}, but it is a shared inbox "
+                                  f"({email.raw.split('@')[0]}@) rather than a named person.",
+                                  -12, "info"))
+        else:
+            factors.append(Factor("email", "Email channel",
+                                  f"Named mailbox at a live domain ({email.domain}) — durable and "
+                                  f"reachable even if the phone dies.", +10, "good"))
+        if email.free_provider:
+            factors.append(Factor("email", "Email channel",
+                                  "Address is on a personal/free provider rather than a company domain.",
+                                  -5, "info"))
+    elif email is not None and email.status == "invalid":
+        reason = email.issues[0] if email.issues else "address is not deliverable"
+        factors.append(Factor("email", "Email channel",
+                              f"Email cannot be delivered — {reason}", -20, "warn"))
+
+    contactability = max(answerability * 100, email_score, 0)
+    best = ""
+    if contactability > 0:
+        best = "phone" if answerability * 100 >= email_score else "email"
+
+    tier_key, tier_label, tier_detail = "dead", "Don't contact", ""
     for threshold, key, label, detail in TIERS:
-        if answerability * 100 >= threshold:
+        if contactability >= threshold:
             tier_key, tier_label, tier_detail = key, label, detail
             break
 
@@ -394,6 +451,9 @@ def evaluate(carrier, analysis: PhoneAnalysis, history: dict | None = None) -> R
         activation=round(activation * 100),
         answerability=round(answerability * 100),
         company_alive=round(company * 100),
+        email_score=email_score,
+        contactability=round(contactability),
+        best_channel=best,
         confidence=int(confidence),
         tier=tier_key,
         tier_label=tier_label,
@@ -416,6 +476,10 @@ def apply(carrier, analysis: PhoneAnalysis, result: RiskResult) -> None:
     carrier.risk_tier = result.tier
     carrier.risk_confidence = result.confidence
     carrier.activation_band = result.activation_band
+    carrier.contactability_score = result.contactability
+    carrier.best_channel = result.best_channel
+    if hasattr(carrier, "email_score"):
+        carrier.email_score = result.email_score
     carrier.risk_reasons = json.dumps([f.to_dict() for f in result.factors])
     carrier.last_verified_at = datetime.utcnow()
 

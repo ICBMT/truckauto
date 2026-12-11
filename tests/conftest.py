@@ -6,17 +6,24 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
 
-# Point the app at a throwaway database BEFORE it is imported.
-_tmp = tempfile.NamedTemporaryFile(suffix=".db", delete=False)
-_tmp.close()
-os.environ["DATABASE_URL"] = f"sqlite:///{_tmp.name}"
-os.environ["AUTOMATION_ENABLED"] = "false"
+# Configure the app *before* it is imported anywhere.
+_tmpdir = tempfile.mkdtemp(prefix="truckauto-tests-")
+os.environ.update(
+    DATABASE_URL=f"sqlite:///{_tmpdir}/test.db",
+    AUTOMATION_ENABLED="false",
+    ENABLE_DNS_CHECKS="false",       # deterministic: no network in unit tests
+    ENVIRONMENT="development",
+    FMCSA_WEBKEY="",
+    CENSUS_DIR=f"{_tmpdir}/census",
+    API_KEY="",
+)
 
-import pytest
-from fastapi.testclient import TestClient
+import pytest  # noqa: E402
+from fastapi.testclient import TestClient  # noqa: E402
 
-from app.main import app
-from app.database import Base, engine
+from app.config import settings  # noqa: E402
+from app.database import Base, engine  # noqa: E402
+from app.main import app  # noqa: E402
 
 
 @pytest.fixture()
@@ -27,8 +34,19 @@ def client():
         yield c
 
 
+@pytest.fixture()
+def census_dir(tmp_path, monkeypatch):
+    """Point the CSV provider at a temporary folder."""
+    import app.services.providers.census_csv as cc
+    monkeypatch.setattr(cc, "CENSUS_DIR", tmp_path)
+    return tmp_path
+
+
+@pytest.fixture()
+def settings_obj():
+    return settings
+
+
 def pytest_sessionfinish(session, exitstatus):
-    try:
-        os.unlink(_tmp.name)
-    except OSError:
-        pass
+    import shutil
+    shutil.rmtree(_tmpdir, ignore_errors=True)

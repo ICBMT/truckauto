@@ -13,13 +13,14 @@ from __future__ import annotations
 
 import asyncio
 import csv
-import os
 from pathlib import Path
 from typing import AsyncIterator
 
 from app.services.providers.base import BaseProvider, register
 
-CENSUS_DIR = Path(os.getenv("CENSUS_DIR", "data/census"))
+from app.config import settings
+
+CENSUS_DIR = settings.census_dir
 
 ALIASES = {
     "dot_number": ["dot_number", "dot", "usdot", "usdot_number", "dotnumber"],

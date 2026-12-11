@@ -1,0 +1,39 @@
+services:
+  db:
+    image: postgres:16-alpine
+    environment:
+      POSTGRES_USER: truckauto
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-change-me}
+      POSTGRES_DB: truckauto
+    volumes:
+      - pgdata:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U truckauto"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+    restart: unless-stopped
+
+  app:
+    build: .
+    depends_on:
+      db:
+        condition: service_healthy
+    environment:
+      DATABASE_URL: postgresql+psycopg://truckauto:${POSTGRES_PASSWORD:-change-me}@db:5432/truckauto
+      ENVIRONMENT: production
+      HOST: 0.0.0.0
+      PORT: 8000
+      WORKERS: ${WORKERS:-2}
+      LOG_LEVEL: INFO
+      FMCSA_WEBKEY: ${FMCSA_WEBKEY:-}
+      CENSUS_DIR: /app/data/census
+      ENABLE_DNS_CHECKS: "true"
+    ports:
+      - "${APP_PORT:-8000}:8000"
+    volumes:
+      - ./data/census:/app/data/census
+    restart: unless-stopped
+
+volumes:
+  pgdata:

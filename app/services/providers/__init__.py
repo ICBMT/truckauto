@@ -10,7 +10,13 @@ from app.services.providers.base import (
     normalize_record,
     register,
 )
-from app.services.providers import fmcsa, census_csv, simulated  # noqa: F401  (registers providers)
+import importlib
+
+# Imported for their side effect only: each module's ``@register`` call populates
+# PROVIDERS. Importing them by name here keeps static analysis honest.
+for _module in ("fmcsa", "census_csv"):
+    importlib.import_module(f"app.services.providers.{_module}")
+del _module
 
 __all__ = [
     "BaseProvider",

@@ -19,7 +19,8 @@ def list_carriers(
     q: str = "", status: str = "", availability: str = "", truck_type: str = "",
     phone_status: str = "", state: str = "",
     risk_tier: str = "", min_activation: int = 0, source: str = "",
-    sort: str = "activation", limit: int = 300,
+    channel: str = "", email_status: str = "",
+    sort: str = "contactability", limit: int = 300, offset: int = 0,
     db: Session = Depends(get_db),
 ):
     query = db.query(Carrier)
@@ -38,9 +39,13 @@ def list_carriers(
     if state: query = query.filter(Carrier.home_base_state == state.upper())
     if risk_tier: query = query.filter(Carrier.risk_tier == risk_tier)
     if source: query = query.filter(Carrier.source == source)
+    if channel: query = query.filter(Carrier.best_channel == channel)
+    if email_status: query = query.filter(Carrier.email_status == email_status)
     if min_activation: query = query.filter(Carrier.activation_probability >= min_activation)
 
-    if sort == "answerability":
+    if sort == "contactability":
+        query = query.order_by(Carrier.contactability_score.desc(), Carrier.answerability_score.desc())
+    elif sort == "answerability":
         query = query.order_by(Carrier.answerability_score.desc())
     elif sort == "company":
         query = query.order_by(Carrier.company_alive_score.desc())
@@ -51,29 +56,32 @@ def list_carriers(
     else:
         query = query.order_by(Carrier.activation_probability.desc(), Carrier.answerability_score.desc())
 
-    return query.limit(limit).all()
+    return query.offset(max(0, offset)).limit(limit).all()
 
 
 @router.get("/export.csv")
 def export_csv(db: Session = Depends(get_db)):
-    rows = db.query(Carrier).order_by(Carrier.activation_probability.desc()).all()
+    rows = db.query(Carrier).order_by(Carrier.contactability_score.desc()).all()
     out = io.StringIO()
     w = csv.writer(out)
     w.writerow([
-        "id", "driver_name", "company_name", "phone", "phone_e164", "email", "mc_number",
-        "dot_number", "dot", "truck_type", "home_base_city", "home_base_state", "status",
-        "availability", "phone_status", "phone_type", "authority_status", "mcs150_date",
-        "oos_date", "power_units", "drivers", "activation_probability", "answerability_score",
-        "company_alive_score", "risk_tier", "risk_confidence", "source", "last_verified_at",
+        "id", "driver_name", "company_name", "phone", "phone_e164", "email", "email_status",
+        "email_score", "mc_number", "dot_number", "truck_type", "home_base_city",
+        "home_base_state", "status", "availability", "phone_status", "phone_type",
+        "authority_status", "mcs150_date", "oos_date", "power_units", "drivers",
+        "activation_probability", "answerability_score", "contactability_score",
+        "best_channel", "company_alive_score", "risk_tier", "risk_confidence", "source",
+        "last_verified_at",
     ])
     for c in rows:
         w.writerow([
-            c.id, c.driver_name, c.company_name, c.phone, c.phone_e164, c.email, c.mc_number,
-            c.dot_number, c.dot_number, c.truck_type, c.home_base_city, c.home_base_state,
-            c.status, c.availability, c.phone_status, c.phone_type, c.authority_status,
-            c.mcs150_date, c.oos_date, c.power_units, c.drivers, c.activation_probability,
-            c.answerability_score, c.company_alive_score, c.risk_tier, c.risk_confidence,
-            c.source, c.last_verified_at,
+            c.id, c.driver_name, c.company_name, c.phone, c.phone_e164, c.email,
+            c.email_status, c.email_score, c.mc_number, c.dot_number, c.truck_type,
+            c.home_base_city, c.home_base_state, c.status, c.availability, c.phone_status,
+            c.phone_type, c.authority_status, c.mcs150_date, c.oos_date, c.power_units,
+            c.drivers, c.activation_probability, c.answerability_score,
+            c.contactability_score, c.best_channel, c.company_alive_score, c.risk_tier,
+            c.risk_confidence, c.source, c.last_verified_at,
         ])
     out.seek(0)
     return StreamingResponse(iter([out.getvalue()]), media_type="text/csv",
@@ -84,6 +92,7 @@ def export_csv(db: Session = Depends(get_db)):
 def create_carrier(payload: CarrierCreate, db: Session = Depends(get_db)):
     c = Carrier(**payload.model_dump())
     c.source = c.source or "manual"
+    c.status = c.status or "active"
     db.add(c)
     db.commit()
     db.refresh(c)
@@ -106,13 +115,16 @@ def carrier_risk(carrier_id: int, db: Session = Depends(get_db)):
     """Full explainable risk breakdown for one carrier."""
     c = db.get(Carrier, carrier_id)
     if not c: raise HTTPException(404, "Carrier not found")
+    from app.services.email_verify import analyze as analyze_email
     shared = job_service._shared_phone_index(db)
     analysis = analyze(c.phone or "")
+    email = analyze_email(c.email) if c.email else None
     history = job_service._history_for(db, c, shared)
-    result = evaluate(c, analysis, history)
+    result = evaluate(c, analysis, history, email=email)
     return {
         "carrier_id": c.id,
         "phone_analysis": analysis.to_dict(),
+        "email_analysis": email.to_dict() if email else None,
         "history": history,
         "risk": result.to_dict(),
     }

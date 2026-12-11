@@ -7,17 +7,17 @@ last month becomes `stale` this month without anyone touching it).
 
 Disable with AUTOMATION_ENABLED=false.
 """
-import os
 import asyncio
 import logging
 
+from app.config import settings
 from app.database import SessionLocal
 from app.models import Carrier, CallLog
 from app.services import jobs
 
 log = logging.getLogger("truckauto.automation")
 
-RESCORE_INTERVAL_HOURS = float(os.getenv("RESCORE_INTERVAL_HOURS", "6"))
+RESCORE_INTERVAL_HOURS = settings.rescore_interval_hours
 
 
 def _recalculate_scores(db) -> int:
@@ -56,7 +56,7 @@ async def run_cycle() -> dict:
 
 
 async def scheduler_loop():
-    if os.getenv("AUTOMATION_ENABLED", "true").lower() not in ("1", "true", "yes"):
+    if not settings.automation_enabled:
         log.info("automation disabled")
         return
     log.info("automation loop started (every %sh)", RESCORE_INTERVAL_HOURS)

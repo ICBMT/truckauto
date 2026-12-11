@@ -16,7 +16,16 @@ def list_loads(status: str = "", limit: int = 200, db: Session = Depends(get_db)
 @router.get("/match")
 def match(equipment: str = "", state: str = "", db: Session = Depends(get_db)):
     carriers = match_available(db, equipment, state)
-    return [{"id": c.id, "driver_name": c.driver_name, "company_name": c.company_name, "phone": c.phone, "phone_e164": c.phone_e164, "truck_type": c.truck_type, "home_base_city": c.home_base_city, "home_base_state": c.home_base_state, "answerability_score": c.answerability_score, "phone_status": c.phone_status, "rating": c.rating} for c in carriers]
+    return [{
+        "id": c.id, "driver_name": c.driver_name, "company_name": c.company_name,
+        "phone": c.phone, "phone_e164": c.phone_e164, "email": c.email,
+        "truck_type": c.truck_type, "home_base_city": c.home_base_city,
+        "home_base_state": c.home_base_state,
+        "answerability_score": c.answerability_score,
+        "contactability_score": c.contactability_score,
+        "best_channel": c.best_channel, "risk_tier": c.risk_tier,
+        "phone_status": c.phone_status, "rating": c.rating,
+    } for c in carriers]
 
 @router.post("", response_model=LoadOut, status_code=201)
 def create_load(payload: LoadCreate, db: Session = Depends(get_db)):
